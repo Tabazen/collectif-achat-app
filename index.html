@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Les Paniers du Marais</title>
+  <meta name="theme-color" content="#2E6B3A">
+  <meta name="description" content="Maquette de démonstration de l'app de commande de l'association ADAME des marais.">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/logo.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- CONTENU -->
+  <div class="demo-banner gutter">Maquette de démonstration. Producteurs, produits, acheteurs et liens de paiement sont fictifs. Aucune donnée n'est envoyée.</div>
+  <header class="topbar gutter">
+    <a class="brand" href="#/">
+      <img class="brand-logo" src="icons/logo.svg" alt="" width="40" height="40" style="border-radius:10px">
+      <span><strong id="app-name">Les Paniers du Marais</strong><small>Association ADAME des marais</small></span>
+    </a>
+    <label class="role-picker">
+      <span>Voir en tant que</span>
+      <select id="role">
+        <option value="acheteur">Acheteur</option>
+        <option value="producteur">Producteur</option>
+        <option value="benevole">Bénévole</option>
+        <option value="admin">Administrateur</option>
+      </select>
+    </label>
+  </header>
+  <nav class="tabs gutter" id="tabs" aria-label="Navigation"></nav>
+  <div id="phase-banner"></div>
+  <main id="main" class="gutter" tabindex="-1"></main>
+  <footer class="footer gutter">
+    <p>Seuls les produits portant le badge « Certifié AB » sont issus de l'agriculture biologique certifiée.</p>
+    <p>L'association met en relation acheteurs et producteurs. Chaque producteur est seul vendeur de ses produits.</p>
+    <p><a href="#/legal">Mentions légales, CGU et confidentialité</a> · <button class="linklike" data-action="reset">Réinitialiser la démo</button></p>
+  </footer>
+  <div id="toast" role="status" aria-live="polite"></div>
+<!-- /CONTENU -->
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+  <script>
+    if ("serviceWorker" in navigator && location.protocol === "https:") {
+      navigator.serviceWorker.register("sw.js").catch(function () {});
+    }
+  </script>
+</body>
+</html>
