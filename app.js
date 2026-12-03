@@ -3,7 +3,7 @@
   "use strict";
 
   // Changer la clé quand les données de démonstration changent : chacun repart des nouveaux exemples.
-  const STORE_KEY = "maquette-paniers-marais-v5";
+  const STORE_KEY = "maquette-paniers-marais-v6";
   const ACHETEUR_DEMO = { nom: "Camille D.", tel: "06 00 00 00 99" };
   const MOT_BIO = /\b(bio|biologiques?|agriculture biologique|AB)\b/i;
 
@@ -14,6 +14,12 @@
     const etat = {
       role: "acheteur",
       phase: "ouverte",          // ouverte | close | annulee
+      // Moment de la semaine une fois les commandes closes (simulé depuis le calendrier).
+      moment: "avant-jeudi",     // avant-jeudi | apres-jeudi | apres-retrait | reclamations-closes
+      // Commandes non retirées ces 3 derniers mois, par acheteur (historique fictif).
+      nonRetraits: { "Camille D.": ["16/10/2026"], "Morgan T.": ["02/10/2026", "06/11/2026"] },
+      absencesTardives: [],      // producteurs ayant annulé leur présence après la clôture
+      fraisAsso: 0,              // frais de paiement d'annulations complètes pris en charge par l'association
       horsLigne: false,
       enAttenteSync: 0,
       avis: {},            // réponses à l'enquête du mois, par public
@@ -65,7 +71,7 @@
       if (!c.pu) c.pu = { statut: "attente", pids: [] };
       if (!c.pu.pids) c.pu.pids = [];
       if (!c.rembourse) c.rembourse = [];
-      if (!c.annules) c.annules = [];
+      completerCommande(c);
       if (mode === "unique") {
         if (!c._unique) c._direct = { payes: c.payes.slice(), surPlace: c.surPlace.slice() };
         c._unique = true;
@@ -79,13 +85,20 @@
     });
   }
 
+  // Champs ajoutés au fil des versions : annulations, demandes, ruptures, réclamations, complément dû à un producteur absent.
+  function completerCommande(c) {
+    ["annules", "demandes", "ruptures", "reclamations", "complementPar"].forEach(k => { if (!c[k]) c[k] = []; });
+    if (c.mandataire === undefined) c.mandataire = "";
+  }
+
   // Complète un état enregistré par une version plus ancienne de la maquette.
   function completer(etat) {
     const neuf = etatInitial();
     if (!etat.presents) etat.presents = neuf.presents;
     if (!etat.choixPaiement) etat.choixPaiement = {};
     if (!etat.avis) etat.avis = {};
-    etat.commandes.forEach(c => { if (!c.surPlace) c.surPlace = []; if (!c.annules) c.annules = []; });
+    etat.commandes.forEach(c => { if (!c.surPlace) c.surPlace = []; completerCommande(c); });
+    ["moment", "nonRetraits", "absencesTardives", "fraisAsso"].forEach(k => { if (etat[k] === undefined) etat[k] = neuf[k]; });
     if (!etat.paiement) etat.paiement = neuf.paiement;
     if (!etat.modePaiement) appliquerMode(etat, "direct");
     return etat;
@@ -181,24 +194,36 @@
     const P = S.paiement, pp = (c.pu && c.pu.pids) || [];
     // Articles annulés par l'acheteur après paiement en ligne : ils restent dans la part payée et sont remboursés sur la carte.
     const annulCarte = (c.annules || []).filter(a => a.mode === "carte");
+    // Réclamations acceptées avec remboursement : remboursées sur la carte si la part a été payée en ligne.
+    const reclRemb = (c.reclamations || []).filter(x => x.statut === "remboursement");
     const groupes = parProducteur(c.lignes);
     annulCarte.forEach(a => { if (!groupes[a.prod]) groupes[a.prod] = []; });
     const parts = Object.entries(groupes).filter(([pid]) => !c.surPlace.includes(+pid)).map(([pid, ls]) => {
       const paye = pp.includes(+pid);
-      const annule = paye ? montant(annulCarte.filter(a => a.prod === +pid)) : 0;
+      const mesAnnul = paye ? annulCarte.filter(a => a.prod === +pid) : [];
+      const annule = montant(mesAnnul);
+      const reclame = paye ? montant(ls.filter(l => reclRemb.some(x => x.pid === l.pid) && !c.nonLivres.includes(l.pid))) : 0;
+      const fraisDe = qui => arrondi(mesAnnul.filter(a => a.fraisPar === qui).reduce((s, a) => s + (a.frais || 0), 0));
       return {
-        pid: +pid, paye,
+        pid: +pid, paye, annule,
         // Avant paiement, un produit non livré est simplement retiré. Après paiement, il est remboursé.
         brut: montant(paye ? ls : ls.filter(l => !c.nonLivres.includes(l.pid))) + annule,
-        rembourse: (paye ? montant(ls.filter(l => c.nonLivres.includes(l.pid))) : 0) + annule,
-        annule,
+        rembourse: (paye ? montant(ls.filter(l => c.nonLivres.includes(l.pid))) : 0) + annule + reclame,
+        // Frais d'un remboursement non rendus par le prestataire, à la charge de celui qui en est la cause.
+        fraisAsso: fraisDe("association"), fraisAcheteur: fraisDe("acheteur"),
       };
     });
     const base = parts.reduce((s, x) => s + x.brut, 0);
     // Part fixe des frais : une par paiement en ligne (deux si l'acheteur a dû payer un complément).
-    const frais = base > 0 ? arrondi(base * P.taux / 100 + P.fixe * Math.max(1, (c.pu && c.pu.n) || 0)) : 0;
+    const n = Math.max(1, (c.pu && c.pu.n) || 0);
+    const frais = base > 0 ? arrondi(base * P.taux / 100 + P.fixe * n) : 0;
+    // Un complément causé par l'absence d'un producteur : la part fixe en plus est à sa charge.
+    const fautifs = (c.complementPar || []).filter(pid => parts.some(x => x.pid === pid));
+    const extra = base > 0 && fautifs.length ? P.fixe * (n - 1) : 0;
     parts.forEach(x => {
-      x.frais = P.quiPaie === "producteurs" && base ? arrondi(frais * x.brut / base) : 0;
+      const part = (base ? (frais - extra) * x.brut / base : 0) + (fautifs.includes(x.pid) ? extra / fautifs.length : 0);
+      // Les frais d'un remboursement pris en charge par l'association ou l'acheteur ne pèsent pas sur le producteur.
+      x.frais = P.quiPaie === "producteurs" && base ? arrondi(Math.max(0, part - x.fraisAsso - x.fraisAcheteur)) : 0;
       x.commission = arrondi(x.brut * P.commission / 100);
       x.net = arrondi(x.brut - x.frais - x.commission - x.rembourse);
     });
@@ -213,6 +238,9 @@
       encaisse: arrondi(somme(payees, "brut") + (acheteurPaieFrais ? partFrais(somme(payees, "brut")) : 0)),
       fraisPaye: arrondi(partFrais(somme(payees, "brut"))),
       rembourse: somme(parts, "rembourse"),
+      // Ce que l'acheteur reçoit vraiment : les remboursements, moins les frais retenus quand il en est la cause.
+      rembourseAcheteur: arrondi(somme(parts, "rembourse") - somme(parts, "fraisAcheteur")),
+      fraisAsso: somme(parts, "fraisAsso"), fraisAcheteur: somme(parts, "fraisAcheteur"),
       commission: somme(parts, "commission"),
       commissionPaye: somme(payees, "commission"),
     };
@@ -236,7 +264,7 @@
 
   // Résumé affiché dans le panier en mode paiement unique.
   function resumeUnique(lignes) {
-    const surPlace = Object.keys(parProducteur(lignes)).map(Number).filter(pid => S.presents.includes(pid) && S.choixPaiement[pid] === "place");
+    const surPlace = Object.keys(parProducteur(lignes)).map(Number).filter(choisitSurPlace);
     const c = { lignes, nonLivres: [], surPlace, payes: [], pu: { statut: "attente", pids: [] } };
     const r = repartition(c), sp = partsSurPlace(c);
     const P = S.paiement;
@@ -247,6 +275,24 @@
       <div>L'association ne détient jamais l'argent.</div>
     </div>`;
   }
+
+  // ---------- Règles de la charte ----------
+
+  const NON_RETRAITS_MAX = 2;      // commandes non retirées en 3 mois avant paiement en ligne obligatoire
+  const OBJECTIF_FIABILITE = 97;   // % d'articles livrés attendu de chaque producteur
+  const ORDRE_MOMENT = { "avant-jeudi": 0, "apres-jeudi": 1, "apres-retrait": 2, "reclamations-closes": 3 };
+  const heure = h => h.replace(/^0/, "").replace(":00", " h").replace(":", " h ");
+  const limiteJeudi = () => `${S.reglages.rappelRetrait.jour} ${heure(S.reglages.rappelRetrait.heure)}`;
+  const limiteReclamation = () => `samedi ${heure(S.reglages.retrait.fin)}`;
+  const avantJeudi = () => S.phase === "ouverte" || (S.phase === "close" && S.moment === "avant-jeudi");
+  const apresRetrait = () => S.phase === "close" && ORDRE_MOMENT[S.moment] >= 2;
+  const reclamationsOuvertes = () => S.phase === "close" && S.moment === "apres-retrait";
+  const nbNonRetraits = nom => (S.nonRetraits[nom] || []).length;
+  const enLigneObligatoire = nom => nbNonRetraits(nom) >= NON_RETRAITS_MAX;
+  // Part des frais de paiement que le prestataire ne rend pas lors d'un remboursement (exemple : la part en pourcentage).
+  const fraisRemb = m => arrondi(m * S.paiement.taux / 100);
+  // Paiement sur place choisi par l'acheteur de la démo, s'il y a droit.
+  const choisitSurPlace = pid => S.presents.includes(pid) && S.choixPaiement[pid] === "place" && !enLigneObligatoire(ACHETEUR_DEMO.nom);
 
   // ---------- Annulation partielle ----------
 
@@ -269,50 +315,139 @@
   }
   const LIBELLE_COURT = { carte: "Remboursé sur la carte", "sur-place": "Remboursé sur place par le producteur", producteur: "Remboursé par le producteur", aucun: "Non payé, rien à rembourser" };
 
-  function resumeAnnulation(c, lignes) {
+  // fraisAcheteur : après la clôture, les frais de paiement non rendus sont déduits du remboursement.
+  function resumeAnnulation(c, lignes, fraisAcheteur) {
     const sommes = {};
     lignes.forEach(l => { const m = modeRemboursement(c, produit(l.pid).prod); sommes[m] = (sommes[m] || 0) + l.qte * l.prix; });
     const morceaux = [];
-    if (sommes.carte) morceaux.push(`<strong>${euros(sommes.carte)}</strong> remboursés sur votre carte`);
+    if (sommes.carte) morceaux.push(fraisAcheteur
+      ? `<strong>${euros(sommes.carte - fraisRemb(sommes.carte))}</strong> remboursés sur votre carte (${euros(sommes.carte)} moins ${euros(fraisRemb(sommes.carte))} de frais de paiement)`
+      : `<strong>${euros(sommes.carte)}</strong> remboursés sur votre carte`);
     if (sommes["sur-place"]) morceaux.push(`<strong>${euros(sommes["sur-place"])}</strong> remboursés sur place vendredi par le producteur`);
     if (sommes.producteur) morceaux.push(`<strong>${euros(sommes.producteur)}</strong> remboursés directement par le producteur`);
     if (sommes.aucun) morceaux.push(`<strong>${euros(sommes.aucun)}</strong> retirés de ce qu'il vous reste à payer`);
-    const tout = lignes.length === c.lignes.length;
+    const tout = !fraisAcheteur && lignes.length === c.lignes.length;
     return (tout ? "Tous les articles sont cochés : c'est toute la commande qui sera annulée. " : "") + morceaux.join(", ") + ".";
   }
 
   // Bloc de l'acheteur : cocher des articles puis les annuler, avec le mode de remboursement affiché pour chacun.
+  // Avant la clôture, l'annulation est libre. Après, c'est une demande que le producteur accepte ou refuse avant jeudi 18 h.
   function blocAnnulation(c) {
-    if (S.phase !== "ouverte" || !c.lignes.length) return "";
-    selAnnul = selAnnul.filter(pid => c.lignes.some(l => l.pid === pid));
-    const sel = c.lignes.filter(l => selAnnul.includes(l.pid));
-    return `<div class="card stack no-print">
-      <h2 style="margin-top:0">Annuler certains articles</h2>
-      <p class="muted" style="margin:0">Cochez les articles dont vous ne voulez plus. Le reste de votre commande est conservé.</p>
-      ${c.lignes.map(l => {
-        const x = produit(l.pid), m = modeRemboursement(c, x.prod);
-        return `<label class="pickup"><input type="checkbox" data-action="sel-annul" data-pid="${l.pid}" ${selAnnul.includes(l.pid) ? "checked" : ""}>
-          <span><strong>${l.qte} × ${esc(x.nom)}</strong> – ${euros(l.qte * l.prix)} <span class="muted">(${esc(prod(x.prod).nom)})</span><br>
-          <small class="muted">${esc(libelleRemb(m, x.prod))}</small></span></label>`;
-      }).join("")}
-      ${sel.length ? `<p class="notice" style="margin:0">${resumeAnnulation(c, sel)}</p>` : ""}
-      <div><button class="danger" data-action="annuler-articles" ${sel.length ? "" : "disabled"}>${!sel.length ? "Annuler les articles cochés"
+    if (S.phase === "annulee" || !c.lignes.length) return "";
+    const ferme = S.phase !== "ouverte";
+    if (ferme && !avantJeudi()) {
+      return `<p class="muted no-print">Les demandes d'annulation se font jusqu'au ${limiteJeudi()}. Votre commande est maintenant due.</p>`;
+    }
+    const lignes = c.lignes.filter(l => !c.demandes.some(d => d.pid === l.pid && d.statut === "attente"));
+    if (!lignes.length) return "";
+    selAnnul = selAnnul.filter(pid => lignes.some(l => l.pid === pid));
+    const sel = lignes.filter(l => selAnnul.includes(l.pid));
+    const bouton = ferme
+      ? `<button class="danger" data-action="demander-annulation" ${sel.length ? "" : "disabled"}>${sel.length ? `Demander l'annulation de ${sel.length} article${sel.length > 1 ? "s" : ""}` : "Demander l'annulation des articles cochés"}</button>`
+      : `<button class="danger" data-action="annuler-articles" ${sel.length ? "" : "disabled"}>${!sel.length ? "Annuler les articles cochés"
         : sel.length === c.lignes.length ? "Annuler toute la commande"
-        : `Annuler ${sel.length} article${sel.length > 1 ? "s" : ""} (${euros(montant(sel))})`}</button></div>
+        : `Annuler ${sel.length} article${sel.length > 1 ? "s" : ""} (${euros(montant(sel))})`}</button>`;
+    return `<div class="card stack no-print">
+      <h2 style="margin-top:0">${ferme ? "Demander l'annulation d'articles" : "Annuler certains articles"}</h2>
+      <p class="muted" style="margin:0">${ferme
+        ? `Les commandes sont closes : votre commande est ferme et les producteurs la préparent. Vous pouvez demander l'annulation d'articles : chaque producteur accepte ou refuse avant le ${limiteJeudi()}. S'il accepte, vous êtes remboursé, moins les frais de paiement que le prestataire ne rend pas.`
+        : `Cochez les articles dont vous ne voulez plus. Le reste de votre commande est conservé. Jusqu'à la clôture du ${S.reglages.cloture.jour} ${heure(S.reglages.cloture.heure)}, l'annulation est libre et sans frais.`}</p>
+      ${lignes.map(l => {
+        const x = produit(l.pid), m = modeRemboursement(c, x.prod), mt = l.qte * l.prix;
+        return `<label class="pickup"><input type="checkbox" data-action="sel-annul" data-pid="${l.pid}" ${selAnnul.includes(l.pid) ? "checked" : ""}>
+          <span><strong>${l.qte} × ${esc(x.nom)}</strong> – ${euros(mt)} <span class="muted">(${esc(prod(x.prod).nom)})</span><br>
+          <small class="muted">${esc(libelleRemb(m, x.prod))}${ferme && m === "carte" ? ` (moins ${euros(fraisRemb(mt))} de frais si le producteur accepte)` : ""}</small></span></label>`;
+      }).join("")}
+      ${sel.length ? `<p class="notice" style="margin:0">${ferme ? "Si le producteur accepte : " : ""}${resumeAnnulation(c, sel, ferme)}</p>` : ""}
+      <div>${bouton}</div>
     </div>`;
   }
 
   // Historique des articles annulés, visible par l'acheteur.
   function blocHistoriqueAnnulations(c) {
-    if (!c.annules || !c.annules.length) return "";
-    return `<div class="card stack"><h2 style="margin-top:0">Articles annulés</h2>
+    const demandes = c.demandes.filter(d => d.statut !== "acceptee");
+    if (!c.annules.length && !demandes.length) return "";
+    const statutDemande = { attente: `<span class="badge attente">Demande envoyée, réponse avant le ${limiteJeudi()}</span>`, refusee: '<span class="badge alerte">Refusée : l\'article reste dû</span>' };
+    return `<div class="card stack"><h2 style="margin-top:0">Annulations</h2>
       <ul style="margin:0">${c.annules.map(a => `<li><span class="strike">${a.qte} × ${esc(produit(a.pid).nom)} – ${euros(a.qte * a.prix)}</span>
-        <span class="muted">(${esc(prod(a.prod).nom)}, le ${esc(a.quand)})</span> <span class="badge ${a.mode === "aucun" ? "local" : "attente"}">${LIBELLE_COURT[a.mode]}</span></li>`).join("")}</ul></div>`;
+        <span class="muted">(${esc(prod(a.prod).nom)}, le ${esc(a.quand)})</span> <span class="badge ${a.mode === "aucun" ? "local" : "attente"}">${LIBELLE_COURT[a.mode]}${a.fraisPar === "acheteur" && a.frais ? `, moins ${euros(a.frais)} de frais` : ""}</span></li>`).join("")}
+        ${demandes.map(d => `<li>${d.qte} × ${esc(produit(d.pid).nom)} – ${euros(d.qte * d.prix)} <span class="muted">(${esc(prod(d.prod).nom)})</span> ${statutDemande[d.statut]}</li>`).join("")}</ul></div>`;
+  }
+
+  // Retrait par une autre personne, désignée par l'acheteur.
+  function blocMandataire(c) {
+    if (S.phase === "annulee" || apresRetrait()) return c.mandataire ? `<p class="muted">Retrait confié à : <strong>${esc(c.mandataire)}</strong></p>` : "";
+    return `<div class="card stack no-print">
+      <h2 style="margin-top:0">Quelqu'un retire à votre place ?</h2>
+      <div class="row" style="align-items:flex-end">
+        <label class="field">Nom de la personne<input type="text" id="mandataire" value="${esc(c.mandataire)}" placeholder="ex. Jean D."></label>
+        <button class="secondaire" data-action="mandataire" data-num="${c.num}">Enregistrer</button>
+      </div>
+      <small class="muted">Les bénévoles verront ce nom sur la liste de retrait. Une commande non retirée à ${heure(S.reglages.retrait.fin)} reste due : les produits frais sont donnés à une structure solidaire.</small>
+    </div>`;
+  }
+
+  // Réclamation de l'acheteur : dans les 24 h qui suivent le retrait, avec une photo.
+  const MOTIFS = ["Produit abîmé", "Erreur de produit ou de quantité", "Qualité insuffisante", "Date limite trop courte", "Autre"];
+  function statutReclamation(c, x) {
+    const p = prod(x.prod);
+    return {
+      attente: `<span class="badge attente">En attente de réponse de ${esc(p.nom)} (48 h)</span>`,
+      remboursement: `<span class="badge ok">${modeRemboursement(c, x.prod) === "carte" ? "Remboursé sur votre carte" : `${esc(p.nom)} vous rembourse`}</span>`,
+      avoir: `<span class="badge ok">Avoir de ${euros(x.montant)} chez ${esc(p.nom)}</span>`,
+      remplacement: '<span class="badge ok">Remplacé la semaine prochaine</span>',
+    }[x.statut] + (x.par === "association" ? ' <span class="badge local">Décision de l\'association</span>' : "");
+  }
+  function blocReclamation(c) {
+    const remisLignes = c.lignes.filter(l => c.remis.includes(produit(l.pid).prod) && !c.nonLivres.includes(l.pid)
+      && !c.reclamations.some(x => x.pid === l.pid));
+    const liste = c.reclamations.length ? `<ul style="margin:0">${c.reclamations.map(x => `<li>${esc(produit(x.pid).nom)} : ${esc(x.motif)}
+      <span class="muted">(photo : ${esc(x.photo)}, le ${esc(x.quand)})</span> ${statutReclamation(c, x)}</li>`).join("")}</ul>` : "";
+    if (!apresRetrait() || (!remisLignes.length && !liste)) return "";
+    const form = reclamationsOuvertes() && remisLignes.length ? `
+      <div class="row" style="align-items:flex-end">
+        <label class="field">Article<select id="recl-article">${remisLignes.map(l => `<option value="${l.pid}">${esc(produit(l.pid).nom)} (${esc(prod(produit(l.pid).prod).nom)})</option>`).join("")}</select></label>
+        <label class="field">Problème<select id="recl-motif">${MOTIFS.map(m => `<option>${m}</option>`).join("")}</select></label>
+        <label class="field">Photo (obligatoire)<input type="file" id="recl-photo" accept="image/*" capture="environment"></label>
+      </div>
+      <div><button class="secondaire" data-action="reclamer" data-num="${c.num}">Envoyer la réclamation</button></div>
+      <small class="muted">Possible jusqu'au ${limiteReclamation()}, 24 h après le retrait. Le producteur répond sous 48 h : remboursement, avoir ou remplacement. Sans réponse, l'association tranche.</small>`
+      : remisLignes.length && !reclamationsOuvertes() ? `<p class="muted" style="margin:0">Le délai de réclamation (${limiteReclamation()}, 24 h après le retrait) est dépassé.</p>` : "";
+    return `<div class="card stack no-print"><h2 style="margin-top:0">Un problème avec un produit ?</h2>${form}${liste}</div>`;
+  }
+
+  // Retire des lignes d'une commande et trace le remboursement de chacune.
+  // fraisPar : qui supporte les frais de paiement non rendus (association avant la clôture, acheteur après).
+  function annulerLignes(c, lignes, fraisPar) {
+    const resume = resumeAnnulation(c, lignes, fraisPar === "acheteur").replace(/<[^>]+>/g, "");
+    const quand = new Date().toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+    const pids = lignes.map(l => l.pid), parProd = {};
+    lignes.forEach(l => {
+      const prodId = produit(l.pid).prod, mode = modeRemboursement(c, prodId), mt = l.qte * l.prix;
+      const frais = mode === "carte" ? fraisRemb(mt) : 0;
+      c.annules.push({ pid: l.pid, prod: prodId, qte: l.qte, prix: l.prix, mode, quand, frais, fraisPar });
+      if (mode === "carte") c.rembourse.push({ pid: l.pid, montant: arrondi(mt - (fraisPar === "acheteur" ? frais : 0)), quand, motif: "annulation" });
+      (parProd[prodId] = parProd[prodId] || []).push(l);
+    });
+    c.lignes = c.lignes.filter(l => !pids.includes(l.pid));
+    c.nonLivres = c.nonLivres.filter(pid => c.lignes.some(l => l.pid === pid));
+    // Un producteur sans article restant sort de la commande (sur place, remis, payé). Le paiement en ligne déjà fait reste tracé dans pu.pids.
+    const restants = pidsCommande(c, S.produits);
+    c.surPlace = c.surPlace.filter(pid => restants.includes(pid));
+    c.remis = c.remis.filter(pid => restants.includes(pid));
+    c.payes = c.payes.filter(pid => restants.includes(pid));
+    Object.entries(parProd).forEach(([prodId, ls]) => {
+      const mode = c.annules.find(a => a.pid === ls[0].pid).mode;
+      email(prod(+prodId).nom, `Commande n° ${c.num} : ${ls.map(l => `${l.qte} × ${produit(l.pid).nom}`).join(", ")} annulé`
+        + (mode === "sur-place" || mode === "producteur" ? ` : remboursez ${euros(montant(ls))}` : mode === "carte" ? ` : ${euros(montant(ls))} remboursés sur la carte, déduits de votre versement` : ""));
+    });
+    return resume;
   }
 
   // Annulation complète de la commande de l'acheteur (bouton dédié, ou tous les articles cochés).
   function annulerCommande(c0) {
     const rembourse = unique() && c0 && c0.pu.pids.length ? arrondi(repartition(c0).encaisse - repartition(c0).rembourse) : 0;
+    if (rembourse) S.fraisAsso = arrondi(S.fraisAsso + fraisRemb(rembourse));
     if (c0) c0.surPlace.forEach(pid => email(prod(pid).nom, `Commande n° ${c0.num} annulée : ${c0.payes.includes(pid) ? "remboursez l'acheteur à votre stand" : "rien à encaisser sur place"}`));
     S.commandes = S.commandes.filter(c => c !== c0);
     selAnnul = [];
@@ -368,7 +503,12 @@
     let bandeau = "";
     if (S.horsLigne) bandeau = `<div class="phase offline gutter">Hors ligne (simulation). ${S.enAttenteSync} remise(s) en attente d'envoi.</div>`;
     else if (S.phase === "ouverte") bandeau = `<div class="phase ouverte gutter">Commandes ouvertes jusqu'au ${R.cloture.jour} ${R.cloture.heure}. Retrait ${dateLongue(VENDREDI)}, ${R.retrait.debut}–${R.retrait.fin}.</div>`;
-    else if (S.phase === "close") bandeau = `<div class="phase close gutter">Commandes closes. Retrait ${dateLongue(VENDREDI)}, ${R.retrait.debut}–${R.retrait.fin}. Réouverture ${R.ouverture.jour} ${R.ouverture.heure}.</div>`;
+    else if (S.phase === "close") bandeau = `<div class="phase close gutter">${{
+      "avant-jeudi": `Commandes closes. Retrait ${dateLongue(VENDREDI)}, ${R.retrait.debut}–${R.retrait.fin}. Réouverture ${R.ouverture.jour} ${R.ouverture.heure}.`,
+      "apres-jeudi": `Commandes closes et dues (délai du ${limiteJeudi()} passé). Retrait ${dateLongue(VENDREDI)}, ${R.retrait.debut}–${R.retrait.fin}.`,
+      "apres-retrait": `Retrait terminé. Réclamations possibles jusqu'au ${limiteReclamation()}.`,
+      "reclamations-closes": `Semaine terminée. Réouverture ${R.ouverture.jour} ${R.ouverture.heure}.`,
+    }[S.moment]}</div>`;
     else bandeau = `<div class="phase close gutter">Pas de retrait cette semaine. Réouverture la semaine prochaine.</div>`;
     document.getElementById("phase-banner").innerHTML = bandeau;
 
@@ -412,10 +552,14 @@
           <li>Vous choisissez vos produits du ${S.reglages.ouverture.jour} au ${S.reglages.cloture.jour} ${S.reglages.cloture.heure}.</li>
           ${unique() ? `<li>Vous payez <strong>une seule fois</strong> par carte pour tout votre panier. Le paiement est réparti automatiquement entre les producteurs. Si un producteur a confirmé sa présence le vendredi, vous pouvez aussi le payer sur place. L'association ne touche jamais l'argent.</li>`
             : `<li>Vous payez <strong>directement chaque producteur</strong>, avec le lien ou le RIB affiché. L'association ne touche jamais l'argent.</li>`}
-          <li>Vous retirez votre commande le vendredi au local.</li>
+          <li>Jusqu'à la clôture, vous pouvez modifier ou annuler librement. Après, votre commande est ferme : une annulation se demande au producteur, avant le ${limiteJeudi()}.</li>
+          <li>Vous retirez votre commande le vendredi au local, ou vous désignez quelqu'un. Une commande non retirée reste due.</li>
         </ol>
         <p class="muted">${actifs} producteurs locaux, dans un rayon de 30 km.</p>
       </div>
+      ${nbNonRetraits(ACHETEUR_DEMO.nom) ? `<p class="notice">${enLigneObligatoire(ACHETEUR_DEMO.nom)
+        ? `Vous avez ${nbNonRetraits(ACHETEUR_DEMO.nom)} commandes non retirées ces 3 derniers mois : le paiement en ligne à la commande est désormais obligatoire.`
+        : `Vous avez ${nbNonRetraits(ACHETEUR_DEMO.nom)} commande non retirée ces 3 derniers mois. À ${NON_RETRAITS_MAX}, le paiement en ligne à la commande devient obligatoire.`}</p>` : ""}
       ${avisDe("acheteurs").envoye ? "" : `<div class="card row spread">
         <span><strong>Enquête du mois :</strong> 2 minutes pour nous dire ce qui va et ce qui ne va pas.</span>
         <a class="btn secondaire" href="#/avis">Donner mon avis</a></div>`}
@@ -533,7 +677,7 @@
   // Répartition du total entre paiements en ligne et paiements sur place, selon les choix de l'acheteur.
   function resumePaiements(groupes) {
     const pids = Object.keys(groupes).map(Number);
-    const place = pids.filter(pid => S.presents.includes(pid) && S.choixPaiement[pid] === "place");
+    const place = pids.filter(choisitSurPlace);
     const ligne = pids.filter(pid => !place.includes(pid));
     const somme = liste => liste.reduce((s, pid) => s + montant(groupes[pid]), 0);
     const morceaux = [];
@@ -547,6 +691,9 @@
     const p = prod(pid);
     if (!S.presents.includes(pid)) {
       return `<p class="muted" style="margin:.5rem 0 0">Paiement en ligne uniquement : ${esc(p.nom)} n'a pas confirmé sa présence vendredi.</p>`;
+    }
+    if (enLigneObligatoire(ACHETEUR_DEMO.nom)) {
+      return `<p class="muted" style="margin:.5rem 0 0">Paiement en ligne obligatoire : ${nbNonRetraits(ACHETEUR_DEMO.nom)} commandes non retirées ces 3 derniers mois.</p>`;
     }
     const choix = S.choixPaiement[pid] || "ligne";
     return `<fieldset class="choix-paiement">
@@ -592,8 +739,10 @@
       <p>Retrait ${dateLongue(VENDREDI)}, ${S.reglages.retrait.debut}–${S.reglages.retrait.fin}, ${esc(window.DEMO_DATA.association.lieu)}.</p>
       <p class="notice">Payez chaque producteur séparément. L'association et les bénévoles ne reçoivent aucun argent.</p>
       ${blocsPaiement(c)}
+      ${blocReclamation(c)}
       ${blocAnnulation(c)}
       ${blocHistoriqueAnnulations(c)}
+      ${blocMandataire(c)}
       ${S.phase === "ouverte" ? `<div class="row no-print">
         <button class="secondaire" data-action="modifier">Modifier</button>
         <button class="danger" data-action="annuler">Annuler ma commande</button></div>` : '<p class="muted">Les commandes sont closes : modification impossible.</p>'}`;
@@ -617,7 +766,8 @@
         ${st === "complement" ? `<p class="notice" style="margin:0">Un producteur que vous deviez payer sur place ne sera pas présent : sa part s'ajoute au paiement en ligne.</p>` : ""}
         <div><span class="muted">Référence :</span> <span class="ref">${refUnique(c.num)}</span> · <span class="muted">${r.parts.map(x => esc(prod(x.pid).nom)).join(", ")}</span></div>
         ${st === "paye" ? "" : `<div><a class="btn" href="#/paiement">Payer ${euros(r.reste)}</a></div>`}
-        ${r.rembourse ? `<p class="notice" style="margin:0">Remboursé : <strong>${euros(r.rembourse)}</strong> pour des articles non livrés ou annulés. Le remboursement arrive sur votre carte sous quelques jours.</p>` : ""}
+        ${r.rembourseAcheteur ? `<p class="notice" style="margin:0">Remboursé : <strong>${euros(r.rembourseAcheteur)}</strong> pour des articles non livrés, annulés ou réclamés${r.fraisAcheteur ? ` (${euros(r.fraisAcheteur)} de frais de paiement retenus sur une annulation après la clôture)` : ""}. Le remboursement arrive sur votre carte sous quelques jours.</p>` : ""}
+        ${st === "attente" || st === "refuse" ? (S.phase === "ouverte" ? `<p class="notice" style="margin:0">À payer avant la clôture du ${S.reglages.cloture.jour} ${heure(S.reglages.cloture.heure)}. Sans paiement à cette heure-là, la commande est annulée automatiquement.</p>` : "") : ""}
       </div>` : ""}
       ${sp.length ? `<div class="card pay-block stack">
         <div class="row spread"><h3>Paiement sur place, vendredi</h3>${sp.every(x => x.encaisse) ? '<span class="badge ok">Réglé</span>' : '<span class="badge local">À régler sur place</span>'}</div>
@@ -634,8 +784,10 @@
             return `<li class="${nl ? "strike" : ""}">${l.qte} × ${esc(produit(l.pid).nom)} (${esc(produit(l.pid).unite)}) – ${euros(l.qte * l.prix)}${nl ? ` <span class="badge alerte">Non livré${payeLigne ? ", remboursé" : ""}</span>` : ""}</li>`;
           }).join("")}</ul></div>`;
       }).join("")}
+      ${blocReclamation(c)}
       ${blocAnnulation(c)}
       ${blocHistoriqueAnnulations(c)}
+      ${blocMandataire(c)}
       <p class="muted">${r.parts.length ? `Votre paiement en ligne est réparti automatiquement entre les producteurs par ${esc(S.paiement.prestataire)}. ` : ""}L'association ne détient jamais l'argent.</p>
       ${S.phase !== "ouverte" ? '<p class="muted">Les commandes sont closes : modification impossible.</p>'
         : dejaPaye ? `<div class="row no-print"><button class="danger" data-action="annuler">Annuler et être remboursé</button></div>
@@ -667,7 +819,7 @@
           <button class="secondaire" data-action="payer-refus">Simuler un refus de carte</button>
           <a class="btn secondaire" href="#/commande">Payer plus tard</a>
         </div>
-        <small class="muted">Payer plus tard reste possible jusqu'à la clôture du ${S.reglages.cloture.jour} ${S.reglages.cloture.heure}.</small>
+        <small class="muted">Payer plus tard reste possible jusqu'à la clôture du ${S.reglages.cloture.jour} ${heure(S.reglages.cloture.heure)}. Sans paiement à cette heure-là, la commande est annulée automatiquement.</small>
       </div>`;
   }
 
@@ -738,7 +890,13 @@
           : '<p class="muted">Aucune commande pour l\'instant.</p>'}
         <p class="row no-print" style="margin-top:.75rem"><button class="secondaire" data-action="imprimer">Imprimer le bon de commande</button></p>
       </div>
+      ${blocDemandesProducteur(pid)}
+      ${blocReclamationsProducteur(pid)}
       <h2>Par acheteur</h2>
+      <p class="muted">${avantJeudi()
+        ? `Rupture de stock : déclarez-la avant le ${limiteJeudi()}. L'acheteur est prévenu et remboursé automatiquement.`
+        : `Le délai de déclaration des ruptures (${limiteJeudi()}) est passé : un produit manquant compte comme « non livré » dans votre indicateur de fiabilité.`}
+        Les frais de paiement d'un remboursement causé par une rupture sont à votre charge.</p>
       ${sc.map(({ c, ls }) => {
         const paye = c.payes.includes(pid);
         const surPlace = c.surPlace.includes(pid);
@@ -756,13 +914,74 @@
             ${c.nonLivres.includes(l.pid)
               ? (puPaye ? ` <span class="badge alerte">Non livré, remboursé ${euros(l.qte * l.prix)}</span>`
                 : ` <span class="badge alerte">Non livré</span> <button class="linklike no-print" data-action="annuler-non-livre" data-num="${c.num}" data-pid="${l.pid}">Annuler le signalement</button>`)
-              : ` <button class="linklike no-print" data-action="non-livre" data-num="${c.num}" data-pid="${l.pid}">${puPaye ? "Signaler non livré et rembourser" : "Signaler non livré"}</button>`}</li>`).join("")}</ul>
+              : ` <button class="linklike no-print" data-action="non-livre" data-num="${c.num}" data-pid="${l.pid}">${avantJeudi() ? "Déclarer une rupture" : puPaye ? "Signaler non livré et rembourser" : "Signaler non livré"}</button>`}</li>`).join("")}</ul>
           <div class="row spread"><strong>${euros(montant(ls.filter(l => !c.nonLivres.includes(l.pid))))}</strong>
             ${pu ? `<span class="muted">${puPaye ? `Votre part versée : <strong>${euros(repartition(c).parts.find(x => x.pid === pid).net)}</strong>` : "Versement après paiement en ligne de l'acheteur"}</span>`
               : `<label class="row"><input type="checkbox" data-action="paye" data-num="${c.num}" ${paye ? "checked" : ""}> ${surPlace ? "Encaissé sur place" : "Payé"}</label>`}</div>
         </div>`;
       }).join("")}
       ${blocAnnulesProducteur(pid)}`;
+  }
+
+  // Demandes d'annulation reçues après la clôture : le producteur accepte ou refuse avant jeudi 18 h.
+  function blocDemandesProducteur(pid) {
+    const liste = [];
+    S.commandes.forEach(c => c.demandes.filter(d => d.prod === pid).forEach(d => liste.push({ c, d })));
+    if (!liste.length) return "";
+    const attente = liste.filter(({ d }) => d.statut === "attente");
+    return `<h2>Demandes d'annulation</h2>
+      <div class="card stack">
+        ${attente.length ? `<p class="notice" style="margin:0"><strong>${attente.length} demande${attente.length > 1 ? "s" : ""} à traiter avant le ${limiteJeudi()}.</strong> Sans réponse, la demande est refusée et la commande reste due.</p>` : ""}
+        ${liste.map(({ c, d }) => `<div class="row spread"><span>${esc(c.acheteur)} <span class="muted">n° ${c.num}</span> : ${d.qte} × ${esc(produit(d.pid).nom)} – ${euros(d.qte * d.prix)}</span>
+          ${d.statut === "attente" ? `<span class="row no-print"><button class="petit" data-action="repondre-demande" data-num="${c.num}" data-pid="${d.pid}" data-rep="oui">Accepter</button>
+            <button class="petit secondaire" data-action="repondre-demande" data-num="${c.num}" data-pid="${d.pid}" data-rep="non">Refuser</button></span>`
+          : d.statut === "acceptee" ? '<span class="badge ok">Acceptée</span>' : `<span class="badge alerte">Refusée${d.auto ? " (délai dépassé)" : ""}</span>`}</div>`).join("")}
+        <small class="muted">Si vous acceptez, l'acheteur est remboursé, moins les frais de paiement non rendus par le prestataire (à sa charge), et l'article sort de votre bon de commande.</small>
+      </div>`;
+  }
+
+  // Réclamations des acheteurs : le producteur répond sous 48 h.
+  function blocReclamationsProducteur(pid) {
+    const liste = [];
+    S.commandes.forEach(c => c.reclamations.filter(x => x.prod === pid).forEach(x => liste.push({ c, x })));
+    if (!liste.length) return "";
+    return `<h2>Réclamations</h2>
+      <div class="card stack">${liste.map(({ c, x }) => `<div class="stack">
+        <div class="row spread"><span><strong>${esc(c.acheteur)}</strong> <span class="muted">n° ${c.num}</span> : ${esc(produit(x.pid).nom)} – ${euros(x.montant)}</span>${x.statut === "attente" ? "" : statutReclamation(c, x)}</div>
+        <div class="muted">${esc(x.motif)} · photo : ${esc(x.photo)} · le ${esc(x.quand)}</div>
+        ${x.statut === "attente" ? boutonsDecision(c, x) : ""}</div>`).join("<hr>")}
+        <small class="muted">Répondez sous 48 h. Sans réponse, l'association tranche. Un remboursement sur carte est déduit de votre versement.</small>
+      </div>`;
+  }
+  function boutonsDecision(c, x) {
+    return `<div class="row no-print">${[["remboursement", "Rembourser"], ["avoir", "Faire un avoir"], ["remplacement", "Remplacer la semaine prochaine"]]
+      .map(([dec, lib], i) => `<button class="petit ${i ? "secondaire" : ""}" data-action="decider-reclamation" data-num="${c.num}" data-id="${x.id}" data-dec="${dec}">${lib}</button>`).join("")}</div>`;
+  }
+
+  // Indicateur de fiabilité d'un producteur, sur les commandes de la semaine.
+  function fiabiliteSemaine(pid) {
+    const f = { lignes: 0, livrees: 0, rupturesPrevenues: 0, rupturesNonPrevenues: 0, absences: S.absencesTardives.includes(pid) ? 1 : 0, reclamations: 0 };
+    S.commandes.forEach(c => {
+      c.lignes.filter(l => produit(l.pid).prod === pid).forEach(l => { f.lignes++; if (!c.nonLivres.includes(l.pid)) f.livrees++; });
+      c.ruptures.filter(r => produit(r.pid).prod === pid).forEach(r => { if (r.prevenue) f.rupturesPrevenues++; else f.rupturesNonPrevenues++; });
+      f.reclamations += c.reclamations.filter(x => x.prod === pid).length;
+    });
+    return f;
+  }
+  const tauxLivre = f => f.lignes ? 100 * f.livrees / f.lignes : 100;
+  const pourcent = v => v.toLocaleString("fr-FR", { maximumFractionDigits: 1 }) + " %";
+
+  function blocFiabilite(pid) {
+    const mois = window.DEMO_DATA.analyse.fiabiliteProducteurs[pid], sem = fiabiliteSemaine(pid);
+    const ligne = (lib, f) => f ? `<tr><td>${lib}</td><td><strong>${pourcent(tauxLivre(f))}</strong> ${tauxLivre(f) < OBJECTIF_FIABILITE ? '<span class="badge attente">Sous l\'objectif</span>' : ""}</td>
+      <td>${f.rupturesPrevenues}</td><td>${f.rupturesNonPrevenues}</td><td>${f.absences}</td><td>${f.reclamations}</td></tr>` : "";
+    return `<h2>Votre fiabilité</h2>
+      <div class="card stack">
+        <div class="table-wrap"><table>
+          <thead><tr><th>Période</th><th>Articles livrés</th><th>Ruptures prévenues</th><th>Ruptures non prévenues</th><th>Absences non prévenues</th><th>Réclamations</th></tr></thead>
+          <tbody>${ligne(`${esc(window.DEMO_DATA.analyse.mois)} (exemple)`, mois)}${ligne("Cette semaine", sem)}</tbody></table></div>
+        <small class="muted">Objectif : ${OBJECTIF_FIABILITE} % d'articles livrés ou plus. C'est un indicateur de suivi, sans sanction : si vous passez en dessous, le bureau prend contact avec vous pour en parler.</small>
+      </div>`;
   }
 
   // Articles annulés par les acheteurs chez ce producteur, avec ce qu'il doit faire (ou non) pour le remboursement.
@@ -777,7 +996,7 @@
         <div class="table-wrap"><table>
           <thead><tr><th>Acheteur</th><th>Article</th><th>Montant</th><th>Remboursement</th><th>Annulé le</th></tr></thead>
           <tbody>${liste.map(({ c, a }) => `<tr><td>${esc(c.acheteur)} <span class="muted">n° ${c.num}</span></td><td>${a.qte} × ${esc(produit(a.pid).nom)}</td>
-            <td>${euros(a.qte * a.prix)}</td><td>${{ carte: "Remboursé sur la carte, déduit de votre versement", "sur-place": "À rembourser à votre stand vendredi", producteur: `À rembourser par vous (${esc(prod(pid).regleManquant.replace(/\.$/, ""))})`, aucun: "Non payé : rien à faire" }[a.mode]}</td>
+            <td>${euros(a.qte * a.prix)}</td><td>${a.fraisPar === "acheteur" ? "Annulation acceptée après la clôture. " : ""}${{ carte: "Remboursé sur la carte, déduit de votre versement", "sur-place": "À rembourser à votre stand vendredi", producteur: `À rembourser par vous (${esc(prod(pid).regleManquant.replace(/\.$/, ""))})`, aucun: "Non payé : rien à faire" }[a.mode]}</td>
             <td>${esc(a.quand)}</td></tr>`).join("")}</tbody></table></div>
         <small class="muted">Ces articles ne sont plus à préparer pour vendredi.</small>
       </div>`;
@@ -899,6 +1118,7 @@
           <button class="secondaire" data-action="demo">Télécharger le bilan du mois (PDF)</button></div>
       </div>
       ${unique() ? releveVersement(pid) : ""}
+      ${blocFiabilite(pid)}
       ${blocMoisProducteur(pid)}`;
   }
 
@@ -924,7 +1144,7 @@
 
   function vueRetrait() {
     const cmds = S.commandes.slice().sort((a, b) => a.acheteur.localeCompare(b.acheteur, "fr"))
-      .filter(c => !rechercheRetrait || c.acheteur.toLowerCase().includes(rechercheRetrait.toLowerCase()));
+      .filter(c => !rechercheRetrait || (c.acheteur + " " + c.mandataire).toLowerCase().includes(rechercheRetrait.toLowerCase()));
     const nbSous = S.commandes.reduce((s, c) => s + Object.keys(parProducteur(c.lignes)).length, 0);
     const nbRemis = S.commandes.reduce((s, c) => s + c.remis.length, 0);
     const entete = `
@@ -934,6 +1154,8 @@
           <button class="${S.horsLigne ? "" : "secondaire"}" data-action="hors-ligne">${S.horsLigne ? "Revenir en ligne" : "Simuler hors ligne"}</button>
         </div></div>
       <p class="notice">Rappel : les bénévoles ne manipulent jamais d'argent. Un acheteur qui n'a pas payé règle directement le producteur, selon sa règle.</p>
+      ${apresRetrait() ? `<p class="notice">Créneau terminé (${heure(S.reglages.retrait.fin)}). Marquez « Non retiré » les commandes qui restent : elles restent dues et les produits frais sont donnés à la structure solidaire.</p>`
+        : `<p class="muted">Le bouton « Non retiré » apparaît à la fin du créneau (${heure(S.reglages.retrait.fin)}).</p>`}
       <p><strong>${nbRemis}</strong> remise(s) sur <strong>${nbSous}</strong> · ${S.commandes.length} acheteurs</p>
       <div class="row no-print" style="margin-bottom:1rem">
         <input type="search" placeholder="Chercher un nom" value="${esc(rechercheRetrait)}" data-action="recherche-retrait" aria-label="Chercher un nom">
@@ -952,9 +1174,14 @@
       const enAttente = Object.keys(g).map(Number).filter(pid => attendEncaissement(c, pid));
       const remettables = Object.keys(g).map(Number).filter(pid => !c.remis.includes(pid) && !enAttente.includes(pid));
       return `<div class="card stack">
-        <div class="row spread"><h3>${esc(c.acheteur)} ${c.tiers ? '<span class="badge local">Sans compte</span>' : ""}</h3>
+        <div class="row spread"><h3>${esc(c.acheteur)} ${c.tiers ? '<span class="badge local">Sans compte</span>' : ""}
+            ${nbNonRetraits(c.acheteur) ? `<span class="badge ${enLigneObligatoire(c.acheteur) ? "alerte" : "attente"}">${nbNonRetraits(c.acheteur)} non retirée${nbNonRetraits(c.acheteur) > 1 ? "s" : ""} en 3 mois</span>` : ""}</h3>
           <span class="row"><span class="muted">n° ${c.num}</span>
-          ${toutFait ? '<span class="badge ok">Tout remis</span>' : remettables.length ? `<button class="petit no-print" data-action="tout-remis" data-num="${c.num}">${enAttente.length ? "Remettre le reste" : "Tout remettre"}</button>` : ""}</span></div>
+          ${c.nonRetire ? `<span class="badge alerte">Non retiré : produits frais donnés</span> <button class="linklike no-print" data-action="annuler-non-retire" data-num="${c.num}">Finalement retiré</button>`
+            : toutFait ? '<span class="badge ok">Tout remis</span>'
+            : `${remettables.length ? `<button class="petit no-print" data-action="tout-remis" data-num="${c.num}">${enAttente.length ? "Remettre le reste" : "Tout remettre"}</button>` : ""}
+              ${apresRetrait() ? `<button class="petit danger no-print" data-action="non-retire" data-num="${c.num}">Non retiré</button>` : ""}`}</span></div>
+        ${c.mandataire ? `<div><span class="badge local">Retrait par : ${esc(c.mandataire)}</span></div>` : ""}
         ${Object.entries(g).map(([pidStr, ls]) => {
           const pid = +pidStr, fait = c.remis.includes(pid), attente = enAttente.includes(pid);
           const du = montant(ls.filter(l => !c.nonLivres.includes(l.pid)));
@@ -1001,6 +1228,7 @@
     const certs = S.producteurs.filter(p => p.certifie && joursAvantFin(p) <= 30);
     const attente = S.producteurs.filter(p => !p.valide);
     const total = S.commandes.reduce((s, c) => s + montant(c.lignes), 0);
+    const sousObjectif = S.producteurs.filter(p => { const f = window.DEMO_DATA.analyse.fiabiliteProducteurs[p.id]; return f && tauxLivre(f) < OBJECTIF_FIABILITE; });
     return `
       <h1>Tableau de bord, semaine ${SEMAINE}</h1>
       <div class="grid">
@@ -1017,9 +1245,23 @@
         ${attente.map(p => `<p><span class="badge attente">À valider</span> ${esc(p.nom)} attend la validation de son compte. <a href="#/a/producteurs">Valider</a></p>`).join("")}
         ${certs.map(p => `<p><span class="badge alerte">Certificat</span> ${esc(p.nom)} : certificat AB ${joursAvantFin(p) < 0 ? "expiré" : `à renouveler dans ${joursAvantFin(p)} jours`}.</p>`).join("")}
         ${ruptures.map(p => `<p><span class="badge alerte">Épuisé</span> ${esc(p.nom)} (${esc(prod(p.prod).nom)})</p>`).join("")}
-        ${!attente.length && !certs.length && !ruptures.length ? '<p class="muted">Rien à signaler.</p>' : ""}
+        ${blocAdminReclamations()}
+        ${sousObjectif.map(p => `<p><span class="badge attente">Fiabilité</span> ${esc(p.nom)} : ${pourcent(tauxLivre(window.DEMO_DATA.analyse.fiabiliteProducteurs[p.id]))} d'articles livrés en ${esc(window.DEMO_DATA.analyse.mois)}, sous l'objectif de ${OBJECTIF_FIABILITE} %. Prendre contact pour en parler. <a href="#/a/analyse">Voir l'analyse</a></p>`).join("")}
+        ${!attente.length && !certs.length && !ruptures.length && !reclamationsEnAttente().length && !sousObjectif.length ? '<p class="muted">Rien à signaler.</p>' : ""}
       </div>
       <div class="row no-print"><button class="secondaire" data-action="demo">Exporter les commandes (tableur)</button></div>`;
+  }
+
+  function reclamationsEnAttente() {
+    const liste = [];
+    S.commandes.forEach(c => c.reclamations.filter(x => x.statut === "attente").forEach(x => liste.push({ c, x })));
+    return liste;
+  }
+  // Réclamations sans réponse : l'association peut trancher à la place du producteur.
+  function blocAdminReclamations() {
+    return reclamationsEnAttente().map(({ c, x }) => `<div class="stack"><p style="margin:0"><span class="badge alerte">Réclamation</span>
+      ${esc(c.acheteur)} (n° ${c.num}) : ${esc(produit(x.pid).nom)} chez ${esc(prod(x.prod).nom)}, ${esc(x.motif.toLowerCase())}. En attente de réponse du producteur depuis le ${esc(x.quand)}.</p>
+      <small class="muted">Sans réponse sous 48 h, l'association tranche :</small>${boutonsDecision(c, x)}</div>`).join("");
   }
 
   function vueAPaiements() {
@@ -1033,7 +1275,9 @@
     // Ventes réglées sur place : hors prestataire, encaissées directement par les producteurs présents.
     const surPlaceTotal = S.commandes.reduce((s, c) => s + partsSurPlace(c).reduce((a, x) => a + x.du, 0), 0);
     const surPlaceEncaisse = S.commandes.reduce((s, c) => s + partsSurPlace(c).filter(x => x.encaisse).reduce((a, x) => a + x.du, 0), 0);
-    const rembourse = reps.reduce((s, r) => s + r.rembourse, 0);
+    const rembourse = reps.reduce((s, r) => s + r.rembourseAcheteur, 0);
+    const fraisAsso = arrondi(S.fraisAsso + reps.reduce((s, r) => s + r.fraisAsso, 0));
+    const fraisAcheteurs = reps.reduce((s, r) => s + r.fraisAcheteur, 0);
     // Total par producteur, toutes commandes payées confondues.
     const parProd = {};
     reps.forEach(r => r.parts.filter(x => x.paye).forEach(x => {
@@ -1061,6 +1305,13 @@
           <li>${esc(P.prestataire)} garde les fonds sur des comptes protégés, au nom de chaque producteur. <strong>L'association ne les détient jamais.</strong></li>
           <li>Chaque producteur reçoit sa part par virement le lundi qui suit le retrait, ${P.quiPaie === "producteurs" ? "frais de paiement déduits" : "sans frais déduits"}${P.commission ? `, moins ${P.commission.toLocaleString("fr-FR")} % de commission pour l'association` : ""}.</li>
           <li>Un produit non livré est remboursé à l'acheteur, sur la part du producteur concerné uniquement.</li>
+          <li><strong>Frais d'un remboursement</strong> (la part que le prestataire ne rend pas) : à la charge de celui qui en est la cause.
+            <div class="table-wrap" style="margin-top:.4rem"><table><thead><tr><th>Cause</th><th>Qui paie</th></tr></thead><tbody>
+              <tr><td>Annulation avant la clôture</td><td>L'association</td></tr>
+              <tr><td>Annulation après la clôture, acceptée par le producteur</td><td>L'acheteur (déduit du remboursement)</td></tr>
+              <tr><td>Rupture, produit non livré ou réclamation</td><td>Le producteur</td></tr>
+              <tr><td>Producteur absent, l'acheteur doit payer un complément</td><td>Le producteur (part fixe du complément)</td></tr>
+              <tr><td>Commande non retirée</td><td>Pas de remboursement</td></tr></tbody></table></div></li>
           <li><strong>Exception : le paiement sur place.</strong> Si un producteur confirme sa présence le vendredi, l'acheteur peut choisir de le payer directement à son stand. Sa part sort alors du paiement en ligne. S'il annule sa présence, ses acheteurs sont prévenus et sa part rejoint leur paiement en ligne.</li>
         </ol>
       </div>
@@ -1084,7 +1335,8 @@
       <div class="grid">
         <div class="card"><div class="muted">Payé par les acheteurs</div><div class="total">${euros(encaisse)}</div><small>${payees.length} paiement${payees.length > 1 ? "s" : ""} unique${payees.length > 1 ? "s" : ""}</small></div>
         <div class="card"><div class="muted">Frais de paiement</div><div class="total">${euros(frais)}</div><small>${{ producteurs: "Payés par les producteurs", association: "À la charge de l'association", acheteur: "Payés par les acheteurs" }[P.quiPaie]}</small></div>
-        <div class="card"><div class="muted">Remboursements</div><div class="total">${euros(rembourse)}</div><small>Produits non livrés</small></div>
+        <div class="card"><div class="muted">Remboursements</div><div class="total">${euros(rembourse)}</div><small>Non livrés, annulations et réclamations</small></div>
+        <div class="card"><div class="muted">Frais de remboursement pour l'association</div><div class="total">${euros(fraisAsso)}</div><small>Annulations avant la clôture.${fraisAcheteurs ? ` ${euros(fraisAcheteurs)} retenus aux acheteurs (annulations après la clôture).` : ""}</small></div>
         <div class="card"><div class="muted">Commission association</div><div class="total">${euros(commission)}</div>${P.quiPaie === "association" ? `<small>Solde après frais : ${euros(commission - frais)}</small>` : ""}</div>
         <div class="card"><div class="muted">Sur place (hors prestataire)</div><div class="total">${euros(surPlaceTotal)}</div><small>${euros(surPlaceEncaisse)} déjà encaissés par les producteurs présents</small></div>
         <div class="card"><div class="muted">En attente de paiement en ligne</div><div class="total">${attente.length}</div><small>${attente.map(c => esc(c.acheteur)).join(", ") || "Aucune"}</small></div>
@@ -1120,10 +1372,12 @@
       <h2>Simuler l'état de la semaine (démo)</h2>
       <div class="card row">
         <button class="${S.phase === "ouverte" ? "" : "secondaire"}" data-action="phase" data-phase="ouverte">Commandes ouvertes</button>
-        <button class="${S.phase === "close" ? "" : "secondaire"}" data-action="phase" data-phase="close">Clôturer maintenant</button>
+        ${[["avant-jeudi", `Clôture (${S.reglages.cloture.jour} ${heure(S.reglages.cloture.heure)})`], ["apres-jeudi", `Après ${limiteJeudi()}`],
+          ["apres-retrait", `Fin du retrait (vendredi ${heure(S.reglages.retrait.fin)})`], ["reclamations-closes", `Fin des réclamations (${limiteReclamation()})`]]
+          .map(([m, lib]) => `<button class="${S.phase === "close" && S.moment === m ? "" : "secondaire"}" data-action="phase" data-phase="close" data-moment="${m}">${lib}</button>`).join("")}
         <button class="${S.phase === "annulee" ? "" : "secondaire"}" data-action="phase" data-phase="annulee">Annuler cette semaine</button>
       </div>
-      <p class="muted">À la clôture, chaque producteur reçoit son bon de commande par e-mail (voir « E-mails envoyés »).</p>`;
+      <p class="muted">À la clôture, chaque producteur reçoit son bon de commande par e-mail (voir « E-mails envoyés ») et les commandes non payées en ligne sont annulées. Après ${limiteJeudi()}, les demandes d'annulation sans réponse sont refusées.</p>`;
   }
 
   function vueAProducteurs() {
@@ -1317,6 +1571,14 @@
           <li>${f.surPlace} paiements sur place · délai moyen de paiement en ligne : ${f.delaiPaiement}</li>
         </ul></div>
 
+      <div class="card stack"><h3>Fiabilité des producteurs</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Producteur</th><th>Articles livrés</th><th>Ruptures prévenues</th><th>Ruptures non prévenues</th><th>Absences non prévenues</th><th>Réclamations</th></tr></thead>
+          <tbody>${Object.entries(A.fiabiliteProducteurs).map(([pid, f]) => `<tr><td>${esc(prod(+pid).nom)}</td>
+            <td><strong>${pourcent(tauxLivre(f))}</strong> ${tauxLivre(f) < OBJECTIF_FIABILITE ? '<span class="badge attente">Prendre contact</span>' : ""}</td>
+            <td>${f.rupturesPrevenues}</td><td>${f.rupturesNonPrevenues}</td><td>${f.absences}</td><td>${f.reclamations}</td></tr>`).join("")}</tbody></table></div>
+        <small>Objectif : ${OBJECTIF_FIABILITE} % d'articles livrés. Indicateur de suivi, sans sanction : sous l'objectif, le bureau prend contact avec le producteur pour en parler. Chaque producteur ne voit que ses propres chiffres.</small></div>
+
       <h2>2. L'enquête de satisfaction</h2>
       <p class="muted">Une note inférieure à ${SEUIL.toLocaleString("fr-FR")} / 5 déclenche une action. Un taux de réponse inférieur à 30 % est signalé.</p>
       ${blocEnquete("acheteurs")}
@@ -1364,13 +1626,16 @@
           // Décocher prévient des acheteurs : on demande une confirmation explicite.
           el.checked = true;
           el.dataset.arme = "1";
-          toast(`${concernes.length} acheteur(s) avaient choisi de vous payer sur place. Décochez à nouveau pour confirmer : ils seront invités à payer en ligne.`);
+          toast(`${concernes.length} acheteur(s) avaient choisi de vous payer sur place. Décochez à nouveau pour confirmer : ils seront invités à payer en ligne.${S.phase !== "ouverte" ? " Après la clôture, cette absence compte dans votre fiabilité et les frais du paiement complémentaire sont à votre charge." : ""}`);
           setTimeout(() => { delete el.dataset.arme; }, 5000);
           return;
         }
         S.presents = S.presents.filter(x => x !== pid);
+        if (S.phase !== "ouverte" && !S.absencesTardives.includes(pid)) S.absencesTardives.push(pid);
         concernes.forEach(c => {
           c.surPlace = c.surPlace.filter(x => x !== pid);
+          // L'acheteur avait déjà payé le reste en ligne : il doit payer un complément, dont la part fixe revient à ce producteur.
+          if (c.pu.pids.length && !c.complementPar.includes(pid)) c.complementPar.push(pid);
           // En paiement unique, sa part rejoint le paiement en ligne de l'acheteur (complément si celui-ci avait déjà payé).
           email(c.acheteur, unique()
             ? `${prod(pid).nom} ne sera pas présent : ${euros(repartition(c).reste)} à payer en ligne`
@@ -1401,12 +1666,12 @@
       if (c) { c.lignes = lignes; c.payes = c.payes.filter(pid => lignes.some(l => produit(l.pid).prod === pid)); }
       else {
         c = { num: S.prochainNum++, acheteur: ACHETEUR_DEMO.nom, tel: ACHETEUR_DEMO.tel, tiers: false, saisiePar: "", lignes, payes: [], remis: [], nonLivres: [], surPlace: [],
-          pu: { statut: "attente", pids: [] }, rembourse: [], annules: [], _unique: unique(), _direct: { payes: [], surPlace: [] } };
+          pu: { statut: "attente", pids: [] }, rembourse: [], annules: [], demandes: [], ruptures: [], reclamations: [], complementPar: [], mandataire: "", _unique: unique(), _direct: { payes: [], surPlace: [] } };
         S.commandes.push(c);
       }
       // Sur place : seulement chez un producteur qui a confirmé sa présence. Sinon, paiement en ligne.
       c.surPlace = Object.keys(parProducteur(lignes)).map(Number)
-        .filter(pid => S.presents.includes(pid) && S.choixPaiement[pid] === "place" && !c.payes.includes(pid));
+        .filter(pid => choisitSurPlace(pid) && !c.payes.includes(pid));
       S.panier = {}; S.cgu = false; S.choixPaiement = {};
       email(ACHETEUR_DEMO.nom, `Confirmation de votre commande n° ${c.num}`);
       c.surPlace.forEach(pid => email(prod(pid).nom, `Commande n° ${c.num} : ${c.acheteur} vous paiera sur place vendredi`));
@@ -1438,32 +1703,110 @@
       if (!sel.length) return;
       if (!confirmer(el, sel.length === c.lignes.length ? "Confirmer : annuler toute la commande" : `Confirmer l'annulation de ${sel.length} article${sel.length > 1 ? "s" : ""}`)) return;
       if (sel.length === c.lignes.length) return annulerCommande(c);
-      // Résumé calculé avant de retirer les articles, tant que l'état de paiement de chaque producteur est intact.
-      const resume = resumeAnnulation(c, sel).replace(/<[^>]+>/g, "");
-      const quand = new Date().toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
-      const parProd = {};
-      sel.forEach(l => {
-        const prodId = produit(l.pid).prod, mode = modeRemboursement(c, prodId);
-        c.annules.push({ pid: l.pid, prod: prodId, qte: l.qte, prix: l.prix, mode, quand });
-        if (mode === "carte") c.rembourse.push({ pid: l.pid, montant: l.qte * l.prix, quand, motif: "annulation" });
-        (parProd[prodId] = parProd[prodId] || []).push(l);
-      });
-      c.lignes = c.lignes.filter(l => !selAnnul.includes(l.pid));
-      c.nonLivres = c.nonLivres.filter(pid => c.lignes.some(l => l.pid === pid));
-      // Un producteur sans article restant sort de la commande (sur place, remis, payé). Le paiement en ligne déjà fait reste tracé dans pu.pids.
-      const restants = pidsCommande(c, S.produits);
-      c.surPlace = c.surPlace.filter(pid => restants.includes(pid));
-      c.remis = c.remis.filter(pid => restants.includes(pid));
-      c.payes = c.payes.filter(pid => restants.includes(pid));
-      Object.entries(parProd).forEach(([prodId, ls]) => {
-        const mode = c.annules.find(a => a.pid === ls[0].pid).mode;
-        email(prod(+prodId).nom, `Commande n° ${c.num} : ${ls.map(l => `${l.qte} × ${produit(l.pid).nom}`).join(", ")} annulé par l'acheteur`
-          + (mode === "sur-place" || mode === "producteur" ? ` : remboursez ${euros(montant(ls))}` : mode === "carte" ? ` : ${euros(montant(ls))} remboursés sur la carte, déduits de votre versement` : ""));
-      });
+      // Avant la clôture, les frais non rendus par le prestataire sont pris en charge par l'association.
+      const resume = annulerLignes(c, sel, "association");
       email(ACHETEUR_DEMO.nom, `Annulation partielle de votre commande n° ${c.num}`);
       selAnnul = [];
       S.flash = "";
       toast(`Articles annulés. ${resume}`);
+      rendre();
+    },
+    "demander-annulation"(el) {
+      const c = maCommande();
+      if (!c || S.phase !== "close" || !avantJeudi()) return;
+      const sel = c.lignes.filter(l => selAnnul.includes(l.pid) && !c.demandes.some(d => d.pid === l.pid && d.statut === "attente"));
+      if (!sel.length) return;
+      if (!confirmer(el, `Confirmer la demande (${sel.length} article${sel.length > 1 ? "s" : ""})`)) return;
+      const quand = new Date().toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+      const parProd = {};
+      sel.forEach(l => {
+        const prodId = produit(l.pid).prod;
+        c.demandes.push({ pid: l.pid, prod: prodId, qte: l.qte, prix: l.prix, statut: "attente", quand });
+        (parProd[prodId] = parProd[prodId] || []).push(l);
+      });
+      Object.entries(parProd).forEach(([prodId, ls]) => email(prod(+prodId).nom,
+        `Demande d'annulation de ${c.acheteur} (n° ${c.num}) : ${ls.map(l => `${l.qte} × ${produit(l.pid).nom}`).join(", ")}. Réponse avant le ${limiteJeudi()}`));
+      selAnnul = [];
+      S.flash = "";
+      toast(`Demande envoyée. Le producteur répond avant le ${limiteJeudi()} ; vous serez prévenu par e-mail.`);
+      rendre();
+    },
+    "repondre-demande"(el) {
+      const c = S.commandes.find(x => x.num === +el.dataset.num);
+      const d = c && c.demandes.find(x => x.pid === +el.dataset.pid && x.statut === "attente");
+      if (!d) return;
+      if (el.dataset.rep === "oui") {
+        if (!confirmer(el, "Confirmer : accepter")) return;
+        d.statut = "acceptee";
+        const ligne = c.lignes.find(l => l.pid === d.pid);
+        const resume = ligne ? annulerLignes(c, [ligne], "acheteur") : "";
+        email(c.acheteur, `Demande d'annulation acceptée : ${produit(d.pid).nom}. ${resume}`);
+        toast(`Demande acceptée. ${c.acheteur} est prévenu(e) : ${resume.replace(/^./, x => x.toLowerCase())}`);
+      } else {
+        d.statut = "refusee";
+        email(c.acheteur, `Demande d'annulation refusée : ${produit(d.pid).nom}. L'article reste dû`);
+        toast(`Demande refusée. ${c.acheteur} est prévenu(e) : l'article reste dû.`);
+      }
+      rendre();
+    },
+    mandataire(el) {
+      const c = S.commandes.find(x => x.num === +el.dataset.num);
+      c.mandataire = document.getElementById("mandataire").value.trim();
+      toast(c.mandataire ? `${c.mandataire} pourra retirer votre commande. Les bénévoles verront son nom.` : "Personne désignée retirée.");
+      rendre();
+    },
+    reclamer(el) {
+      const c = S.commandes.find(x => x.num === +el.dataset.num);
+      if (!c || !reclamationsOuvertes()) return;
+      const fichier = document.getElementById("recl-photo").files[0];
+      if (!fichier) return toast("Ajoutez une photo du produit pour envoyer la réclamation.");
+      const pid = +document.getElementById("recl-article").value, ligne = c.lignes.find(l => l.pid === pid);
+      const x = { id: Date.now(), pid, prod: produit(pid).prod, motif: document.getElementById("recl-motif").value, photo: fichier.name,
+        montant: ligne.qte * ligne.prix, quand: new Date().toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" }), statut: "attente" };
+      c.reclamations.push(x);
+      email(prod(x.prod).nom, `Réclamation de ${c.acheteur} (n° ${c.num}) : ${produit(pid).nom}, ${x.motif.toLowerCase()}. Réponse sous 48 h`);
+      toast(`Réclamation envoyée à ${prod(x.prod).nom}. Réponse sous 48 h, sinon l'association tranche.`);
+      rendre();
+    },
+    "decider-reclamation"(el) {
+      const c = S.commandes.find(x => x.num === +el.dataset.num);
+      const x = c && c.reclamations.find(r => r.id === +el.dataset.id && r.statut === "attente");
+      if (!x) return;
+      x.statut = el.dataset.dec;
+      x.par = S.role === "admin" ? "association" : "producteur";
+      const carte = modeRemboursement(c, x.prod) === "carte";
+      if (x.statut === "remboursement" && carte) c.rembourse.push({ pid: x.pid, montant: x.montant, quand: x.quand, motif: "reclamation" });
+      const texte = { remboursement: carte ? `${euros(x.montant)} remboursés sur votre carte` : `${prod(x.prod).nom} vous rembourse ${euros(x.montant)}`,
+        avoir: `avoir de ${euros(x.montant)} chez ${prod(x.prod).nom}`, remplacement: "produit remplacé la semaine prochaine" }[x.statut];
+      email(c.acheteur, `Réclamation sur ${produit(x.pid).nom} : ${texte}`);
+      if (x.par === "association") email(prod(x.prod).nom, `Réclamation de ${c.acheteur} tranchée par l'association : ${texte}`);
+      toast(`Réclamation traitée : ${texte}. ${c.acheteur} est prévenu(e).`);
+      rendre();
+    },
+    "non-retire"(el) {
+      const c = S.commandes.find(x => x.num === +el.dataset.num);
+      if (!c || !apresRetrait()) return;
+      if (!confirmer(el, "Confirmer : non retiré")) return;
+      c.nonRetire = true;
+      const liste = S.nonRetraits[c.acheteur] = S.nonRetraits[c.acheteur] || [];
+      liste.push(new Date().toLocaleDateString("fr-FR"));
+      // La commande reste due : ce qui devait être payé sur place passe dans le paiement en ligne.
+      const aPayer = c.surPlace.filter(pid => !c.payes.includes(pid));
+      if (unique() && aPayer.length) {
+        c.surPlace = c.surPlace.filter(pid => c.payes.includes(pid));
+        email(c.acheteur, `Commande n° ${c.num} non retirée : lien de paiement de ${euros(repartition(c).reste)} pour la partie due`);
+      }
+      email(c.acheteur, `Commande n° ${c.num} non retirée : elle reste due, les produits frais ont été donnés`);
+      const bloque = liste.length >= NON_RETRAITS_MAX;
+      if (bloque) email(c.acheteur, "Paiement en ligne désormais obligatoire à la commande");
+      toast(`${c.acheteur} : commande non retirée, produits frais donnés.${bloque ? ` ${liste.length} non-retraits en 3 mois : paiement en ligne obligatoire pour ses prochaines commandes.` : ""}`);
+      rendre();
+    },
+    "annuler-non-retire"(el) {
+      const c = S.commandes.find(x => x.num === +el.dataset.num);
+      c.nonRetire = false;
+      (S.nonRetraits[c.acheteur] || []).pop();
+      toast(`${c.acheteur} : marqué comme retiré.`);
       rendre();
     },
     "payer-ok"() {
@@ -1521,17 +1864,20 @@
       const aRembourser = unique() && c.pu.pids.includes(produit(ligne.pid).prod) && !c.surPlace.includes(produit(ligne.pid).prod) ? ligne.qte * ligne.prix : 0;
       if (!confirmer(el, aRembourser ? `Confirmer : rembourser ${euros(aRembourser)} à ${c.acheteur}` : `Confirmer : prévenir ${c.acheteur}`)) return;
       c.nonLivres.push(+el.dataset.pid);
-      email(c.acheteur, `Produit non livré : ${produit(+el.dataset.pid).nom}`);
+      const prevenue = avantJeudi();
+      c.ruptures.push({ pid: +el.dataset.pid, prevenue, quand: new Date().toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" }) });
+      email(c.acheteur, `${prevenue ? "Rupture" : "Produit non livré"} : ${produit(+el.dataset.pid).nom}`);
       if (aRembourser) {
         c.rembourse.push({ pid: ligne.pid, montant: aRembourser, quand: new Date().toLocaleString("fr-FR") });
         email(c.acheteur, `Remboursement de ${euros(aRembourser)} sur votre carte`);
       }
-      toast(aRembourser ? `${euros(aRembourser)} remboursés à ${c.acheteur}, déduits de votre versement.` : `${c.acheteur} serait prévenu(e) par e-mail.`);
+      toast(`${prevenue ? "Rupture déclarée. " : "Non livré, hors délai du jeudi (compte dans votre fiabilité). "}${aRembourser ? `${euros(aRembourser)} remboursés à ${c.acheteur}, déduits de votre versement.` : `${c.acheteur} est prévenu(e) par e-mail.`}`);
       rendre();
     },
     "annuler-non-livre"(el) {
       const c = S.commandes.find(x => x.num === +el.dataset.num);
       c.nonLivres = c.nonLivres.filter(pid => pid !== +el.dataset.pid);
+      c.ruptures = c.ruptures.filter(r => r.pid !== +el.dataset.pid);
       email(c.acheteur, `Finalement livré : ${produit(+el.dataset.pid).nom}`);
       toast(`Signalement annulé. ${c.acheteur} serait prévenu(e) que le produit sera bien livré.`);
       rendre();
@@ -1597,7 +1943,7 @@
       // Une personne sans smartphone paie sur place les producteurs présents, en ligne ou par virement les autres.
       const surPlace = Object.keys(parProducteur(lignes)).map(Number).filter(pid => S.presents.includes(pid));
       const ct = { num: S.prochainNum++, acheteur: tiers.nom.trim(), tel: tiers.tel.trim(), tiers: true, saisiePar: "Bénévole", lignes, payes: [], remis: [], nonLivres: [], surPlace,
-        pu: { statut: "attente", pids: [] }, rembourse: [], annules: [], _unique: unique(), _direct: { payes: [], surPlace: [] } };
+        pu: { statut: "attente", pids: [] }, rembourse: [], annules: [], demandes: [], ruptures: [], reclamations: [], complementPar: [], mandataire: "", _unique: unique(), _direct: { payes: [], surPlace: [] } };
       S.commandes.push(ct);
       const enLigneTiers = unique() && resteEnLigne(ct).length;
       if (enLigneTiers) email(ct.acheteur, `Lien de paiement : ${euros(repartition(ct).reste)} pour votre commande`);
@@ -1607,18 +1953,41 @@
       rendre();
     },
     phase(el) {
-      const avant = S.phase;
-      if (el.dataset.phase === avant) return;
-      if (el.dataset.phase === "close" && !confirmer(el, `Confirmer : envoyer les bons de commande`)) return;
-      if (el.dataset.phase === "annulee" && !confirmer(el, `Confirmer : prévenir ${S.commandes.length} acheteurs`)) return;
-      S.phase = el.dataset.phase;
-      if (S.phase === "close" && avant !== "close") {
-        S.producteurs.filter(p => sousCommandes(p.id).length).forEach(p => email(p.nom, `Bon de commande de la semaine ${SEMAINE}`));
-        toast("Semaine clôturée. Les bons de commande seraient envoyés aux producteurs.");
-      } else if (S.phase === "annulee") {
+      const avant = S.phase, cible = el.dataset.phase, moment = el.dataset.moment || "avant-jeudi";
+      if (cible === avant && (cible !== "close" || moment === S.moment)) return;
+      if (cible === "close" && avant !== "close" && !confirmer(el, "Confirmer : clôturer et envoyer les bons de commande")) return;
+      if (cible === "annulee" && !confirmer(el, `Confirmer : prévenir ${S.commandes.length} acheteurs`)) return;
+      S.phase = cible;
+      const msg = [];
+      if (cible === "close") {
+        if (avant !== "close") {
+          // Paiement en ligne non fait à la clôture : la commande est annulée et le stock rendu (sauf saisie par un bénévole).
+          const nonPayees = unique() ? S.commandes.filter(c => !c.tiers && enLigne(c).length && !c.pu.pids.length) : [];
+          nonPayees.forEach(c => {
+            email(c.acheteur, `Commande n° ${c.num} annulée : non payée à la clôture`);
+            c.surPlace.forEach(pid => email(prod(pid).nom, `Commande n° ${c.num} annulée (non payée) : rien à encaisser sur place`));
+          });
+          S.commandes = S.commandes.filter(c => !nonPayees.includes(c));
+          S.producteurs.filter(p => sousCommandes(p.id).length).forEach(p => email(p.nom, `Bon de commande de la semaine ${SEMAINE}`));
+          msg.push("Semaine clôturée : les bons de commande seraient envoyés aux producteurs.");
+          if (nonPayees.length) msg.push(`${nonPayees.length} commande${nonPayees.length > 1 ? "s" : ""} non payée${nonPayees.length > 1 ? "s" : ""} annulée${nonPayees.length > 1 ? "s" : ""} automatiquement.`);
+        }
+        S.moment = moment;
+        if (ORDRE_MOMENT[moment] >= 1) {
+          // Délai du jeudi passé : les demandes d'annulation sans réponse sont refusées.
+          let n = 0;
+          S.commandes.forEach(c => c.demandes.filter(d => d.statut === "attente").forEach(d => {
+            d.statut = "refusee"; d.auto = true; n++;
+            email(c.acheteur, `Demande d'annulation sans réponse avant le ${limiteJeudi()} : ${produit(d.pid).nom} reste dû`);
+          }));
+          if (n) msg.push(`${n} demande${n > 1 ? "s" : ""} d'annulation sans réponse refusée${n > 1 ? "s" : ""}.`);
+        }
+        if (avant === "close") msg.push({ "avant-jeudi": "Retour avant le jeudi.", "apres-jeudi": `Délai du ${limiteJeudi()} passé.`, "apres-retrait": "Créneau de retrait terminé.", "reclamations-closes": "Délai de réclamation passé." }[moment]);
+      } else if (cible === "annulee") {
         S.commandes.forEach(c => email(c.acheteur, "Pas de retrait cette semaine"));
-        toast("Semaine annulée. Les acheteurs seraient prévenus.");
-      } else toast("Commandes ouvertes.");
+        msg.push("Semaine annulée. Les acheteurs seraient prévenus.");
+      } else { S.moment = "avant-jeudi"; msg.push("Commandes ouvertes."); }
+      toast(msg.join(" "));
       rendre();
     },
     "valider-producteur"(el) { prod(+el.dataset.pid).valide = true; email(prod(+el.dataset.pid).nom, "Votre compte producteur est validé"); toast("Producteur validé."); rendre(); },
