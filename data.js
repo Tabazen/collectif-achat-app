@@ -112,6 +112,18 @@ window.DEMO_DATA = {
     ventesParProducteur: { 1: 1240, 2: 610, 3: 1020, 4: 430, 5: 380, 6: 290, 7: 520, 8: 610, 10: 280 },
     ventesParCategorie: { legumes: 1240, viande: 1020, pain: 610, boissons: 760, laitier: 430, oeufs: 380, fruits: 370, miel: 290, epicerie: 280 },
     fiabilite: { epuises: 14, nonLivres: 3, nonRetires: 2, surPlace: 18, delaiPaiement: "1,6 jour" },
+    // Fiabilité du mois par producteur : articles commandés et livrés, ruptures, absences non prévenues, réclamations.
+    fiabiliteProducteurs: {
+      1: { lignes: 142, livrees: 141, rupturesPrevenues: 1, rupturesNonPrevenues: 0, absences: 0, reclamations: 1 },
+      2: { lignes: 58, livrees: 58, rupturesPrevenues: 0, rupturesNonPrevenues: 0, absences: 1, reclamations: 0 },
+      3: { lignes: 24, livrees: 24, rupturesPrevenues: 0, rupturesNonPrevenues: 0, absences: 0, reclamations: 0 },
+      4: { lignes: 40, livrees: 39, rupturesPrevenues: 1, rupturesNonPrevenues: 0, absences: 0, reclamations: 0 },
+      5: { lignes: 51, livrees: 51, rupturesPrevenues: 0, rupturesNonPrevenues: 0, absences: 0, reclamations: 0 },
+      6: { lignes: 22, livrees: 22, rupturesPrevenues: 0, rupturesNonPrevenues: 0, absences: 0, reclamations: 0 },
+      7: { lignes: 48, livrees: 45, rupturesPrevenues: 1, rupturesNonPrevenues: 2, absences: 0, reclamations: 1 },
+      8: { lignes: 66, livrees: 66, rupturesPrevenues: 0, rupturesNonPrevenues: 0, absences: 0, reclamations: 0 },
+      10: { lignes: 19, livrees: 19, rupturesPrevenues: 0, rupturesNonPrevenues: 0, absences: 0, reclamations: 0 },
+    },
     enquete: {
       acheteurs: { reponses: 31, cibles: 52, notes: { produits: 4.6, organisation: 3.9, plateforme: 4.1, local: 3.4 }, recommandation: 8.7,
         souhaits: ["Fromage de vache", "Volaille", "Fruits rouges en saison"],
