@@ -3,7 +3,7 @@
   "use strict";
 
   // Changer la clé quand les données de démonstration changent : chacun repart des nouveaux exemples.
-  const STORE_KEY = "maquette-paniers-marais-v3";
+  const STORE_KEY = "maquette-paniers-marais-v5";
   const ACHETEUR_DEMO = { nom: "Camille D.", tel: "06 00 00 00 99" };
   const MOT_BIO = /\b(bio|biologiques?|agriculture biologique|AB)\b/i;
 
@@ -11,7 +11,7 @@
 
   function etatInitial() {
     const d = JSON.parse(JSON.stringify(window.DEMO_DATA));
-    return {
+    const etat = {
       role: "acheteur",
       phase: "ouverte",          // ouverte | close | annulee
       horsLigne: false,
@@ -33,7 +33,49 @@
       majeur: false,
       emails: [],
       prochainNum: 107,
+      // Paiement unique : l'acheteur paie une fois, le prestataire répartit entre les producteurs.
+      // Les frais sont des valeurs d'exemple, à remplacer par la grille du prestataire retenu.
+      modePaiement: "unique",   // unique | direct
+      paiement: { prestataire: "Stripe Connect", taux: 1.5, fixe: 0.25, commission: 0, quiPaie: "producteurs" },
     };
+    // Dans la démo, les commandes déjà passées sont payées, sauf celle saisie par un bénévole (lien envoyé par SMS).
+    // pu.pids : producteurs réglés par le paiement en ligne. Les producteurs « sur place » n'y figurent pas.
+    etat.commandes.forEach(c => {
+      c.pu = c.tiers ? { statut: "attente", pids: [] }
+        : { statut: "paye", quand: "samedi (démo)", n: 1, pids: pidsCommande(c, etat.produits).filter(pid => !c.surPlace.includes(pid)) };
+    });
+    appliquerMode(etat, etat.modePaiement);
+    return etat;
+  }
+
+  // Producteurs d'une commande. La liste des produits est passée en paramètre, car S n'existe pas encore pendant etatInitial.
+  function pidsCommande(c, produits) {
+    const ids = [];
+    c.lignes.forEach(l => {
+      const x = produits.find(p => p.id === l.pid);
+      if (x && !ids.includes(x.prod)) ids.push(x.prod);
+    });
+    return ids;
+  }
+
+  // Passe toutes les commandes d'un mode de paiement à l'autre, en gardant les états du mode quitté.
+  function appliquerMode(etat, mode) {
+    etat.modePaiement = mode;
+    etat.commandes.forEach(c => {
+      if (!c.pu) c.pu = { statut: "attente", pids: [] };
+      if (!c.pu.pids) c.pu.pids = [];
+      if (!c.rembourse) c.rembourse = [];
+      if (mode === "unique") {
+        if (!c._unique) c._direct = { payes: c.payes.slice(), surPlace: c.surPlace.slice() };
+        c._unique = true;
+        // Le paiement sur place reste possible chez les producteurs présents ; le reste passe dans le paiement en ligne.
+        c.surPlace = c._direct.surPlace.filter(pid => etat.presents.includes(pid) && !c.pu.pids.includes(pid));
+        c.payes = [...new Set([...c.pu.pids, ...c._direct.payes.filter(pid => c.surPlace.includes(pid))])];
+      } else {
+        if (c._unique && c._direct) { c.payes = c._direct.payes; c.surPlace = c._direct.surPlace; }
+        c._unique = false;
+      }
+    });
   }
 
   // Complète un état enregistré par une version plus ancienne de la maquette.
@@ -43,6 +85,8 @@
     if (!etat.choixPaiement) etat.choixPaiement = {};
     if (!etat.avis) etat.avis = {};
     etat.commandes.forEach(c => { if (!c.surPlace) c.surPlace = []; });
+    if (!etat.paiement) etat.paiement = neuf.paiement;
+    if (!etat.modePaiement) appliquerMode(etat, "direct");
     return etat;
   }
 
@@ -111,6 +155,92 @@
   }
   const montant = lignes => lignes.reduce((s, l) => s + l.qte * l.prix, 0);
 
+  // ---------- Paiement unique ----------
+
+  const unique = () => S.modePaiement === "unique";
+  const arrondi = n => Math.round(n * 100) / 100;
+  const refUnique = num => `ADM-S${SEMAINE}-${String(num).padStart(4, "0")}`;
+  // Versement aux producteurs le lundi qui suit le retrait.
+  function dateVersement() { const d = new Date(VENDREDI); d.setDate(d.getDate() + 3); return d; }
+
+  // Répartition d'une commande : part de chaque producteur, frais, commission, remboursements, montant versé.
+  // Producteurs payés en ligne (tous sauf ceux choisis « sur place »), et ceux qui restent à payer en ligne.
+  const enLigne = c => pidsCommande(c, S.produits).filter(pid => !c.surPlace.includes(pid));
+  const resteEnLigne = c => enLigne(c).filter(pid => !(c.pu.pids || []).includes(pid));
+  // attente | refuse | complement (un producteur a basculé en ligne après paiement) | paye | sans-objet (tout sur place)
+  function statutPU(c) {
+    if (!enLigne(c).length) return "sans-objet";
+    if (!resteEnLigne(c).length) return "paye";
+    if ((c.pu.pids || []).length) return "complement";
+    return c.pu.statut === "refuse" ? "refuse" : "attente";
+  }
+
+  // Répartition de la partie en ligne d'une commande : part de chaque producteur, frais, commission, remboursements, montant versé.
+  function repartition(c) {
+    const P = S.paiement, pp = (c.pu && c.pu.pids) || [];
+    const parts = Object.entries(parProducteur(c.lignes)).filter(([pid]) => !c.surPlace.includes(+pid)).map(([pid, ls]) => {
+      const paye = pp.includes(+pid);
+      return {
+        pid: +pid, paye,
+        // Avant paiement, un produit non livré est simplement retiré. Après paiement, il est remboursé.
+        brut: montant(paye ? ls : ls.filter(l => !c.nonLivres.includes(l.pid))),
+        rembourse: paye ? montant(ls.filter(l => c.nonLivres.includes(l.pid))) : 0,
+      };
+    });
+    const base = parts.reduce((s, x) => s + x.brut, 0);
+    // Part fixe des frais : une par paiement en ligne (deux si l'acheteur a dû payer un complément).
+    const frais = base > 0 ? arrondi(base * P.taux / 100 + P.fixe * Math.max(1, (c.pu && c.pu.n) || 0)) : 0;
+    parts.forEach(x => {
+      x.frais = P.quiPaie === "producteurs" && base ? arrondi(frais * x.brut / base) : 0;
+      x.commission = arrondi(x.brut * P.commission / 100);
+      x.net = arrondi(x.brut - x.frais - x.commission - x.rembourse);
+    });
+    const somme = (liste, k) => arrondi(liste.reduce((s, x) => s + x[k], 0));
+    const payees = parts.filter(x => x.paye), aPayer = parts.filter(x => !x.paye);
+    const partFrais = montantBrut => base ? frais * montantBrut / base : 0;
+    const acheteurPaieFrais = P.quiPaie === "acheteur";
+    return {
+      parts, base, frais,
+      totalAcheteur: arrondi(base + (acheteurPaieFrais ? frais : 0)),
+      reste: arrondi(somme(aPayer, "brut") + (acheteurPaieFrais ? partFrais(somme(aPayer, "brut")) : 0)),
+      encaisse: arrondi(somme(payees, "brut") + (acheteurPaieFrais ? partFrais(somme(payees, "brut")) : 0)),
+      fraisPaye: arrondi(partFrais(somme(payees, "brut"))),
+      rembourse: somme(parts, "rembourse"),
+      commission: somme(parts, "commission"),
+      commissionPaye: somme(payees, "commission"),
+    };
+  }
+
+  // Montant à régler sur place à chaque producteur présent choisi par l'acheteur.
+  function partsSurPlace(c) {
+    return Object.entries(parProducteur(c.lignes)).filter(([pid]) => c.surPlace.includes(+pid))
+      .map(([pid, ls]) => ({ pid: +pid, du: montant(ls.filter(l => !c.nonLivres.includes(l.pid))), encaisse: c.payes.includes(+pid) }));
+  }
+
+  function tableRepartition(r, simple) {
+    const P = S.paiement;
+    const colFrais = !simple && P.quiPaie === "producteurs", colComm = !simple && P.commission > 0, colRemb = r.rembourse > 0;
+    return `<div class="table-wrap"><table>
+      <thead><tr><th>Producteur</th><th>Part</th>${colFrais ? "<th>Frais de paiement</th>" : ""}${colComm ? "<th>Commission association</th>" : ""}${colRemb ? "<th>Remboursé</th>" : ""}${simple ? "" : "<th>Versé au producteur</th>"}</tr></thead>
+      <tbody>${r.parts.map(x => `<tr><td>${esc(prod(x.pid).nom)}</td><td>${euros(x.brut)}</td>
+        ${colFrais ? `<td>−${euros(x.frais)}</td>` : ""}${colComm ? `<td>−${euros(x.commission)}</td>` : ""}
+        ${colRemb ? `<td>${x.rembourse ? "−" + euros(x.rembourse) : ""}</td>` : ""}${simple ? "" : `<td><strong>${euros(x.net)}</strong></td>`}</tr>`).join("")}</tbody></table></div>`;
+  }
+
+  // Résumé affiché dans le panier en mode paiement unique.
+  function resumeUnique(lignes) {
+    const surPlace = Object.keys(parProducteur(lignes)).map(Number).filter(pid => S.presents.includes(pid) && S.choixPaiement[pid] === "place");
+    const c = { lignes, nonLivres: [], surPlace, payes: [], pu: { statut: "attente", pids: [] } };
+    const r = repartition(c), sp = partsSurPlace(c);
+    const P = S.paiement;
+    return `<div class="notice stack" style="margin:0">
+      ${r.parts.length ? `<div><strong>Un seul paiement en ligne : ${euros(r.totalAcheteur)}</strong>${P.quiPaie === "acheteur" ? ` (dont ${euros(r.frais)} de frais de paiement)` : ""}.
+        ${esc(P.prestataire)} verse ensuite automatiquement à ${r.parts.length > 1 ? `chacun des ${r.parts.length} producteurs sa part` : "ce producteur sa part"}.</div>` : ""}
+      ${sp.length ? `<div><strong>Sur place vendredi : ${euros(sp.reduce((s, x) => s + x.du, 0))}</strong>, à régler directement à ${sp.map(x => esc(prod(x.pid).nom)).join(", ")}.</div>` : ""}
+      <div>L'association ne détient jamais l'argent.</div>
+    </div>`;
+  }
+
   function toast(msg) {
     const t = document.getElementById("toast");
     t.textContent = msg;
@@ -140,7 +270,7 @@
     acheteur: [["#/", "Accueil"], ["#/catalogue", "Catalogue"], ["#/panier", "Panier"], ["#/commande", "Ma commande"], ["#/producteurs", "Producteurs"], ["#/avis", "Mon avis"]],
     producteur: [["#/p/commandes", "Mes commandes"], ["#/p/produits", "Mes produits"], ["#/p/fiche", "Ma fiche"], ["#/p/recap", "Récapitulatif"], ["#/p/avis", "Mon avis"]],
     benevole: [["#/b/retrait", "Retrait du vendredi"], ["#/b/tiers", "Commande pour un tiers"], ["#/b/avis", "Mon avis"]],
-    admin: [["#/a/tableau", "Tableau de bord"], ["#/a/analyse", "Analyse du mois"], ["#/a/calendrier", "Calendrier"], ["#/a/producteurs", "Producteurs"], ["#/a/emails", "E-mails envoyés"]],
+    admin: [["#/a/tableau", "Tableau de bord"], ["#/a/paiements", "Paiements"], ["#/a/analyse", "Analyse du mois"], ["#/a/calendrier", "Calendrier"], ["#/a/producteurs", "Producteurs"], ["#/a/emails", "E-mails envoyés"]],
   };
   const ACCUEIL = { acheteur: "#/", producteur: "#/p/commandes", benevole: "#/b/retrait", admin: "#/a/tableau" };
 
@@ -172,6 +302,7 @@
     if (m) return () => vueFicheProducteur(+m[1]);
     const table = {
       "#/": vueAccueil, "#/catalogue": vueCatalogue, "#/panier": vuePanier, "#/commande": vueCommande, "#/producteurs": vueProducteurs,
+      "#/paiement": vuePaiement, "#/a/paiements": vueAPaiements,
       "#/p/commandes": vuePCommandes, "#/p/produits": vuePProduits, "#/p/fiche": vuePFiche, "#/p/recap": vuePRecap,
       "#/b/retrait": vueRetrait, "#/b/tiers": vueTiers,
       "#/a/tableau": vueTableau, "#/a/calendrier": vueCalendrier, "#/a/producteurs": vueAProducteurs, "#/a/emails": vueEmails, "#/a/analyse": vueAnalyse,
@@ -198,7 +329,8 @@
         <h2 style="margin-top:0">Comment ça marche</h2>
         <ol>
           <li>Vous choisissez vos produits du ${S.reglages.ouverture.jour} au ${S.reglages.cloture.jour} ${S.reglages.cloture.heure}.</li>
-          <li>Vous payez <strong>directement chaque producteur</strong>, avec le lien ou le RIB affiché. L'association ne touche jamais l'argent.</li>
+          ${unique() ? `<li>Vous payez <strong>une seule fois</strong> par carte pour tout votre panier. Le paiement est réparti automatiquement entre les producteurs. Si un producteur a confirmé sa présence le vendredi, vous pouvez aussi le payer sur place. L'association ne touche jamais l'argent.</li>`
+            : `<li>Vous payez <strong>directement chaque producteur</strong>, avec le lien ou le RIB affiché. L'association ne touche jamais l'argent.</li>`}
           <li>Vous retirez votre commande le vendredi au local.</li>
         </ol>
         <p class="muted">${actifs} producteurs locaux, dans un rayon de 30 km.</p>
@@ -305,11 +437,11 @@
         </div>`).join("")}
       <div class="card stack">
         <div class="row spread"><span>Total</span><span class="total">${euros(montant(lignes))}</span></div>
-        ${resumePaiements(groupes)}
+        ${unique() ? resumeUnique(lignes) : resumePaiements(groupes)}
         ${alcool ? `<label class="row"><input type="checkbox" data-action="majeur" ${S.majeur ? "checked" : ""}> Je certifie avoir 18 ans ou plus (produits alcoolisés).</label>` : ""}
-        <label class="row"><input type="checkbox" data-action="cgu" ${S.cgu ? "checked" : ""}> J'ai lu les <a href="#/legal">conditions d'utilisation</a>. Je paierai chaque producteur directement.</label>
+        <label class="row"><input type="checkbox" data-action="cgu" ${S.cgu ? "checked" : ""}> J'ai lu les <a href="#/legal">conditions d'utilisation</a>. ${unique() ? "Je paie en ligne en une fois (le montant est réparti entre les producteurs), et sur place les producteurs que j'ai choisis." : "Je paierai chaque producteur directement."}</label>
         <div class="row">
-          <button data-action="valider" ${S.phase !== "ouverte" ? "disabled" : ""}>${c ? "Enregistrer les modifications" : "Valider ma commande"}</button>
+          <button data-action="valider" ${S.phase !== "ouverte" ? "disabled" : ""}>${c ? "Enregistrer les modifications" : unique() ? "Valider et payer" : "Valider ma commande"}</button>
           <a class="btn secondaire" href="#/catalogue">Continuer mes achats</a>
         </div>
         ${S.erreurPanier ? `<p class="error" role="alert">${esc(S.erreurPanier)}</p>` : ""}
@@ -333,12 +465,12 @@
   function choixPaiementHtml(pid) {
     const p = prod(pid);
     if (!S.presents.includes(pid)) {
-      return `<p class="muted" style="margin:.5rem 0 0">Paiement en ligne uniquement : ${esc(p.nom)} ne sera pas présent vendredi.</p>`;
+      return `<p class="muted" style="margin:.5rem 0 0">Paiement en ligne uniquement : ${esc(p.nom)} n'a pas confirmé sa présence vendredi.</p>`;
     }
     const choix = S.choixPaiement[pid] || "ligne";
     return `<fieldset class="choix-paiement">
-      <legend>Comment payer ${esc(p.nom)} ?</legend>
-      <label><input type="radio" name="paie-${pid}" data-action="choix-paiement" data-pid="${pid}" value="ligne" ${choix === "ligne" ? "checked" : ""}> En ligne, dès maintenant</label>
+      <legend>Comment payer ${esc(p.nom)} ? <span class="badge ok">Présent vendredi</span></legend>
+      <label><input type="radio" name="paie-${pid}" data-action="choix-paiement" data-pid="${pid}" value="ligne" ${choix === "ligne" ? "checked" : ""}> ${unique() ? "En ligne, dans le paiement unique" : "En ligne, dès maintenant"}</label>
       <label><input type="radio" name="paie-${pid}" data-action="choix-paiement" data-pid="${pid}" value="place" ${choix === "place" ? "checked" : ""}> Sur place, vendredi, directement au producteur (espèces, chèque${p.paiements.some(m => m.libelle === "SumUp") ? " ou carte" : ""})</label>
     </fieldset>`;
   }
@@ -372,6 +504,7 @@
   function vueCommande() {
     const c = maCommande();
     if (!c) return `<h1>Ma commande</h1><div class="card"><p>Aucune commande cette semaine.</p>${S.phase === "ouverte" ? '<a class="btn" href="#/catalogue">Commander</a>' : ""}</div>`;
+    if (unique()) return vueCommandeUnique(c);
     return `
       <h1>Ma commande n° ${c.num}</h1>
       ${S.flash ? `<div class="succes" role="status"><strong>${esc(S.flash)}</strong><br>Étape suivante : payez chaque producteur ci-dessous, avec la référence indiquée. Un e-mail récapitulatif vous est envoyé.</div>` : ""}
@@ -381,6 +514,76 @@
       ${S.phase === "ouverte" ? `<div class="row no-print">
         <button class="secondaire" data-action="modifier">Modifier</button>
         <button class="danger" data-action="annuler">Annuler ma commande</button></div>` : '<p class="muted">Les commandes sont closes : modification impossible.</p>'}`;
+  }
+
+  function vueCommandeUnique(c) {
+    const r = repartition(c), st = statutPU(c), sp = partsSurPlace(c);
+    const dejaPaye = c.pu.pids.length > 0;
+    const badgePU = { paye: '<span class="badge ok">Payé</span>', complement: '<span class="badge attente">Complément à payer</span>', refuse: '<span class="badge alerte">Refusé</span>' }[st] || '<span class="badge attente">À payer</span>';
+    const suite = st === "paye" ? "Un reçu vous est envoyé par e-mail. Chaque producteur reçoit sa part automatiquement."
+      : st === "sans-objet" ? "Rien à payer en ligne : vous réglez vos producteurs sur place vendredi."
+      : "Il reste à payer la partie en ligne de votre commande, en une seule fois.";
+    return `
+      <h1>Ma commande n° ${c.num}</h1>
+      ${S.flash ? `<div class="succes" role="status"><strong>${esc(S.flash)}</strong><br>${suite}</div>` : ""}
+      <p>Retrait ${dateLongue(VENDREDI)}, ${S.reglages.retrait.debut}–${S.reglages.retrait.fin}, ${esc(window.DEMO_DATA.association.lieu)}.</p>
+      ${r.parts.length ? `<div class="card pay-block stack">
+        <div class="row spread"><h3>Paiement en ligne (une seule fois)</h3>${badgePU}</div>
+        <div class="row spread"><span>${st === "paye" ? `Payé le ${esc(c.pu.quand)}` : st === "complement" ? "Reste à payer" : "Montant à payer en une fois"}</span>
+          <span class="total">${euros(st === "paye" ? r.totalAcheteur : r.reste)}</span></div>
+        ${st === "complement" ? `<p class="notice" style="margin:0">Un producteur que vous deviez payer sur place ne sera pas présent : sa part s'ajoute au paiement en ligne.</p>` : ""}
+        <div><span class="muted">Référence :</span> <span class="ref">${refUnique(c.num)}</span> · <span class="muted">${r.parts.map(x => esc(prod(x.pid).nom)).join(", ")}</span></div>
+        ${st === "paye" ? "" : `<div><a class="btn" href="#/paiement">Payer ${euros(r.reste)}</a></div>`}
+        ${r.rembourse ? `<p class="notice" style="margin:0">Remboursé : <strong>${euros(r.rembourse)}</strong> pour un produit non livré. Le remboursement arrive sur votre carte sous quelques jours.</p>` : ""}
+      </div>` : ""}
+      ${sp.length ? `<div class="card pay-block stack">
+        <div class="row spread"><h3>Paiement sur place, vendredi</h3>${sp.every(x => x.encaisse) ? '<span class="badge ok">Réglé</span>' : '<span class="badge local">À régler sur place</span>'}</div>
+        ${sp.map(x => `<div class="row spread"><span>${esc(prod(x.pid).nom)} ${x.encaisse ? '<span class="badge ok">Encaissé</span>' : ""}</span><strong>${euros(x.du)}</strong></div>
+          ${x.encaisse || S.phase !== "ouverte" ? "" : `<div><button class="secondaire petit" data-action="passer-en-ligne" data-num="${c.num}" data-pid="${x.pid}">Payer ${esc(prod(x.pid).nom)} en ligne plutôt</button></div>`}`).join("")}
+        <p class="muted" style="margin:0">Réglez directement chaque producteur à son stand (espèces, chèque, ou carte s'il en accepte). Il vous remet sa partie de la commande après paiement. Les bénévoles n'encaissent rien.</p>
+      </div>` : ""}
+      ${Object.entries(parProducteur(c.lignes)).map(([pidStr, ls]) => {
+        const p = prod(+pidStr), place = c.surPlace.includes(+pidStr), payeLigne = c.pu.pids.includes(+pidStr);
+        return `<div class="card stack"><div class="row spread"><h3>${esc(p.nom)} ${badge(p)}</h3>
+            <span class="row">${place ? '<span class="badge local">Sur place</span>' : '<span class="badge ab">En ligne</span>'}<strong>${euros(montant(ls))}</strong></span></div>
+          <ul>${ls.map(l => {
+            const nl = c.nonLivres.includes(l.pid);
+            return `<li class="${nl ? "strike" : ""}">${l.qte} × ${esc(produit(l.pid).nom)} (${esc(produit(l.pid).unite)}) – ${euros(l.qte * l.prix)}${nl ? ` <span class="badge alerte">Non livré${payeLigne ? ", remboursé" : ""}</span>` : ""}</li>`;
+          }).join("")}</ul></div>`;
+      }).join("")}
+      <p class="muted">${r.parts.length ? `Votre paiement en ligne est réparti automatiquement entre les producteurs par ${esc(S.paiement.prestataire)}. ` : ""}L'association ne détient jamais l'argent.</p>
+      ${S.phase !== "ouverte" ? '<p class="muted">Les commandes sont closes : modification impossible.</p>'
+        : dejaPaye ? `<div class="row no-print"><button class="danger" data-action="annuler">Annuler et être remboursé</button></div>
+            <p class="muted">Commande déjà payée en ligne : pour la modifier, annulez-la (remboursement intégral de la partie en ligne) puis repassez commande.</p>`
+        : `<div class="row no-print"><button class="secondaire" data-action="modifier">Modifier</button>
+            <button class="danger" data-action="annuler">Annuler ma commande</button></div>`}`;
+  }
+
+  // Page de paiement simulée. Dans l'app réelle, c'est la page sécurisée du prestataire : l'association ne voit jamais la carte.
+  function vuePaiement() {
+    const c = maCommande();
+    if (!c) return `<h1>Paiement</h1><div class="card"><p>Aucune commande à payer.</p><a class="btn" href="#/catalogue">Aller au catalogue</a></div>`;
+    const st = statutPU(c);
+    if (st === "paye" || st === "sans-objet") return `<h1>Paiement</h1><div class="card"><p>${st === "paye" ? "La partie en ligne de cette commande est déjà payée." : "Rien à payer en ligne : vous réglez vos producteurs sur place vendredi."}</p><a class="btn" href="#/commande">Voir ma commande</a></div>`;
+    const r = repartition(c), P = S.paiement, sp = partsSurPlace(c);
+    const aPayer = Object.assign({}, r, { parts: r.parts.filter(x => !x.paye), rembourse: 0 });
+    return `
+      <h1>Paiement de la commande n° ${c.num}</h1>
+      <div class="card stack">
+        <p class="notice" style="margin:0">Simulation. Dans l'app réelle, vous seriez envoyé sur la page de paiement sécurisée de ${esc(P.prestataire)}. L'association ne voit jamais votre numéro de carte.</p>
+        <div class="row spread"><span>${st === "complement" ? "Complément à payer" : "Montant à payer en une fois"}</span><span class="total">${euros(r.reste)}</span></div>
+        ${P.quiPaie === "acheteur" ? `<small class="muted">Frais de paiement inclus.</small>` : ""}
+        <h3>Répartition automatique entre les producteurs</h3>
+        ${tableRepartition(aPayer, true)}
+        ${sp.length ? `<p class="muted" style="margin:0">Hors paiement en ligne, à régler sur place vendredi : ${sp.map(x => `${esc(prod(x.pid).nom)} (${euros(x.du)})`).join(", ")}.</p>` : ""}
+        ${c.pu.statut === "refuse" ? `<p class="error" role="alert">Paiement refusé par la banque (simulation). Aucun montant n'a été prélevé. Vous pouvez réessayer.</p>` : ""}
+        <div class="row">
+          <button data-action="payer-ok">Simuler un paiement accepté</button>
+          <button class="secondaire" data-action="payer-refus">Simuler un refus de carte</button>
+          <a class="btn secondaire" href="#/commande">Payer plus tard</a>
+        </div>
+        <small class="muted">Payer plus tard reste possible jusqu'à la clôture du ${S.reglages.cloture.jour} ${S.reglages.cloture.heure}.</small>
+      </div>`;
   }
 
   function vueProducteurs() {
@@ -439,7 +642,8 @@
         <label class="row"><input type="checkbox" data-action="presence" ${present ? "checked" : ""}>
           Je serai présent au local et j'accepte le paiement sur place</label>
         ${present ? `<p class="muted" style="margin:0">Les acheteurs peuvent choisir de vous payer sur place. Vous encaissez vous-même et remettez la commande après paiement : les bénévoles ne touchent pas à l'argent.</p>`
-          : `<p class="muted" style="margin:0">Vos acheteurs paient uniquement en ligne cette semaine.</p>`}
+          : `<p class="muted" style="margin:0">Vos acheteurs paient uniquement en ligne cette semaine${unique() ? ", dans leur paiement unique" : ""}.</p>`}
+        ${unique() ? blocPaiementProducteur(pid) : ""}
         ${aEncaisser.length ? `<div class="notice"><strong>À encaisser sur place : ${euros(totalSurPlace)}</strong> (${aEncaisser.length} commande${aEncaisser.length > 1 ? "s" : ""})
           <ul style="margin:.4rem 0 0">${aEncaisser.map(({ c, ls }) => `<li>${esc(c.acheteur)} : ${euros(montant(ls.filter(l => !c.nonLivres.includes(l.pid))))}</li>`).join("")}</ul></div>` : ""}
       </div>
@@ -453,19 +657,59 @@
       ${sc.map(({ c, ls }) => {
         const paye = c.payes.includes(pid);
         const surPlace = c.surPlace.includes(pid);
+        // En paiement unique, la part de ce producteur est réglée soit en ligne (pu.pids), soit sur place (encaissée par lui).
+        const pu = unique() && !surPlace, puPaye = pu && c.pu.pids.includes(pid);
+        const badgePaiement = surPlace ? '<span class="badge local">Paiement sur place</span>'
+          : pu ? (puPaye ? '<span class="badge ok">Payé en ligne (paiement unique)</span>' : '<span class="badge attente">Paiement en ligne en attente</span>')
+          : '<span class="badge ab">Paiement en ligne</span>';
         return `<div class="card stack">
           <div class="row spread"><h3>${esc(c.acheteur)} ${c.tiers ? '<span class="badge local">Saisie par un bénévole</span>' : ""}
-            ${surPlace ? '<span class="badge local">Paiement sur place</span>' : '<span class="badge ab">Paiement en ligne</span>'}</h3>
-            <span class="ref">${reference(c.num, pid)}</span></div>
+            ${badgePaiement}</h3>
+            <span class="ref">${unique() ? refUnique(c.num) : reference(c.num, pid)}</span></div>
           <div class="muted">${c.tel ? esc(c.tel) : "Pas de téléphone"}</div>
           <ul>${ls.map(l => `<li class="${c.nonLivres.includes(l.pid) ? "strike" : ""}">${l.qte} × ${esc(produit(l.pid).nom)} – ${euros(l.qte * l.prix)}
             ${c.nonLivres.includes(l.pid)
-              ? ` <span class="badge alerte">Non livré</span> <button class="linklike no-print" data-action="annuler-non-livre" data-num="${c.num}" data-pid="${l.pid}">Annuler le signalement</button>`
-              : ` <button class="linklike no-print" data-action="non-livre" data-num="${c.num}" data-pid="${l.pid}">Signaler non livré</button>`}</li>`).join("")}</ul>
+              ? (puPaye ? ` <span class="badge alerte">Non livré, remboursé ${euros(l.qte * l.prix)}</span>`
+                : ` <span class="badge alerte">Non livré</span> <button class="linklike no-print" data-action="annuler-non-livre" data-num="${c.num}" data-pid="${l.pid}">Annuler le signalement</button>`)
+              : ` <button class="linklike no-print" data-action="non-livre" data-num="${c.num}" data-pid="${l.pid}">${puPaye ? "Signaler non livré et rembourser" : "Signaler non livré"}</button>`}</li>`).join("")}</ul>
           <div class="row spread"><strong>${euros(montant(ls.filter(l => !c.nonLivres.includes(l.pid))))}</strong>
-            <label class="row"><input type="checkbox" data-action="paye" data-num="${c.num}" ${paye ? "checked" : ""}> ${surPlace ? "Encaissé sur place" : "Payé"}</label></div>
+            ${pu ? `<span class="muted">${puPaye ? `Votre part versée : <strong>${euros(repartition(c).parts.find(x => x.pid === pid).net)}</strong>` : "Versement après paiement en ligne de l'acheteur"}</span>`
+              : `<label class="row"><input type="checkbox" data-action="paye" data-num="${c.num}" ${paye ? "checked" : ""}> ${surPlace ? "Encaissé sur place" : "Payé"}</label>`}</div>
         </div>`;
       }).join("")}`;
+  }
+
+  // Parts d'un producteur sur les commandes de la semaine, en mode paiement unique.
+  // Seulement les parts payées en ligne : les ventes encaissées sur place ne passent pas par le prestataire.
+  function partsProducteur(pid) {
+    return sousCommandes(pid).map(({ c }) => ({ c, x: repartition(c).parts.find(x => x.pid === pid) })).filter(({ x }) => x);
+  }
+
+  function blocPaiementProducteur(pid) {
+    const parts = partsProducteur(pid);
+    const payees = parts.filter(({ x }) => x.paye);
+    const net = payees.reduce((s, { x }) => s + x.net, 0);
+    const attente = parts.length - payees.length;
+    return `<p style="margin:0">Paiement unique activé : les acheteurs qui paient en ligne le font en une fois pour tout leur panier, et ${esc(S.paiement.prestataire)} vous verse automatiquement votre part.</p>
+      <div class="notice"><strong>Versement prévu le ${dateLongue(dateVersement())} : ${euros(net)}</strong>
+        (${payees.length} commande${payees.length > 1 ? "s" : ""} payée${payees.length > 1 ? "s" : ""})${attente ? `<br>${attente} commande${attente > 1 ? "s" : ""} en attente de paiement.` : ""}
+        <a href="#/p/recap">Voir le détail</a></div>`;
+  }
+
+  // Relevé de versement de la semaine pour un producteur.
+  function releveVersement(pid) {
+    const P = S.paiement;
+    const parts = partsProducteur(pid).filter(({ x }) => x.paye);
+    if (!parts.length) return `<div class="card"><h2 style="margin-top:0">Votre versement de la semaine</h2><p class="muted">Aucune commande payée pour l'instant.</p></div>`;
+    const t = k => parts.reduce((s, { x }) => s + x[k], 0);
+    return `<div class="card stack">
+      <h2 style="margin-top:0">Votre versement du ${dateLongue(dateVersement())}</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Commande</th><th>Ventes</th><th>Frais de paiement</th><th>Commission</th><th>Remboursé</th><th>Versé</th></tr></thead>
+        <tbody>${parts.map(({ c, x }) => `<tr><td>n° ${c.num} · ${esc(c.acheteur)}</td><td>${euros(x.brut)}</td><td>${x.frais ? "−" + euros(x.frais) : "–"}</td><td>${x.commission ? "−" + euros(x.commission) : "–"}</td><td>${x.rembourse ? "−" + euros(x.rembourse) : "–"}</td><td>${euros(x.net)}</td></tr>`).join("")}
+          <tr><th>Total</th><th>${euros(t("brut"))}</th><th>${t("frais") ? "−" + euros(t("frais")) : "–"}</th><th>${t("commission") ? "−" + euros(t("commission")) : "–"}</th><th>${t("rembourse") ? "−" + euros(t("rembourse")) : "–"}</th><th>${euros(t("net"))}</th></tr></tbody></table></div>
+      <small class="muted">Virement de ${esc(P.prestataire)} sur votre compte bancaire. ${P.quiPaie === "producteurs" ? `Frais de paiement répartis au prorata de vos ventes (exemple : ${P.taux.toLocaleString("fr-FR")} % + ${euros(P.fixe)} par paiement).` : P.quiPaie === "association" ? "Les frais de paiement sont pris en charge par l'association." : "Les frais de paiement sont payés par l'acheteur."}</small>
+    </div>`;
   }
 
   function vuePProduits() {
@@ -518,8 +762,13 @@
         ${p.certifie ? `<p>Valable jusqu'au ${new Date(p.certFin).toLocaleDateString("fr-FR")}${certValide(p) && joursAvantFin(p) <= 30 ? ` <span class="badge alerte">Expire dans ${joursAvantFin(p)} jours</span>` : ""}${!certValide(p) ? ' <span class="badge alerte">Expiré</span>' : ""}</p>`
           : `<p class="muted">Aucun certificat déposé. Vos produits sont affichés avec le badge « Producteur local ».</p>`}
         <p><button class="secondaire" data-action="demo">Déposer un certificat (PDF ou photo)</button></p>
-        <h2>Moyens de paiement</h2>
-        <ul>${p.paiements.map(m => `<li>${esc(m.libelle)} : <span class="ref">${esc(m.valeur)}</span></li>`).join("")}</ul>
+        ${unique() ? `<h2>Compte de paiement</h2>
+          ${p.valide ? `<p><span class="badge ok">Vérifié</span> Compte ${esc(S.paiement.prestataire)} actif. Vos parts sont versées chaque lundi sur votre compte bancaire.</p>`
+            : `<p><span class="badge attente">Vérification en cours</span> ${esc(S.paiement.prestataire)} vérifie votre identité, votre SIRET et votre RIB. Vous recevrez des paiements une fois le compte validé.</p>`}
+          <p class="muted">L'association ne voit ni vos coordonnées bancaires ni vos pièces d'identité : c'est le prestataire de paiement qui les vérifie et les conserve.</p>
+          <p><button class="secondaire" data-action="demo">Gérer mon compte de paiement</button></p>`
+        : `<h2>Moyens de paiement</h2>
+        <ul>${p.paiements.map(m => `<li>${esc(m.libelle)} : <span class="ref">${esc(m.valeur)}</span></li>`).join("")}</ul>`}
         <h2>Mes règles</h2>
         <p><strong>Produit manquant :</strong> ${esc(p.regleManquant)}</p>
         <p><strong>Non payé au retrait :</strong> ${esc(p.regleNonPaye)}</p>
@@ -545,6 +794,7 @@
         <div class="row"><button class="secondaire" data-action="demo">Télécharger le bilan du mois (tableur)</button>
           <button class="secondaire" data-action="demo">Télécharger le bilan du mois (PDF)</button></div>
       </div>
+      ${unique() ? releveVersement(pid) : ""}
       ${blocMoisProducteur(pid)}`;
   }
 
@@ -608,6 +858,7 @@
             <input type="checkbox" data-action="remis" data-num="${c.num}" data-pid="${pid}" ${fait ? "checked" : ""} ${attente ? "disabled" : ""}>
             <span><strong>${esc(prod(pid).nom)}</strong> ${c.payes.includes(pid) ? '<span class="badge ok">Payé</span>'
               : attente ? `<span class="badge local">Paiement sur place : ${euros(du)}</span><br><span class="muted">Envoyer l'acheteur au stand du producteur (${esc(prod(pid).nom)}) : il encaisse et remet la commande lui-même.</span>`
+              : unique() ? `<span class="badge attente">Paiement en attente</span><br><span class="muted">Le lien de paiement a été envoyé à l'acheteur. Il peut payer sur son téléphone avant de repartir.</span>`
               : `<span class="badge attente">Non payé : ${esc(prod(pid).regleNonPaye)}</span>`}<br>
               ${ls.filter(l => !c.nonLivres.includes(l.pid)).map(l => `${l.qte} × ${esc(produit(l.pid).nom)}`).join(", ") || '<span class="muted">Rien à remettre</span>'}</span>
           </label>`;
@@ -628,7 +879,7 @@
           <label class="field">Téléphone<input type="text" data-tiers="tel" value="${esc(tiers.tel)}"></label>
           <label class="field">Commune<input type="text" data-tiers="commune" value="${esc(tiers.commune)}"></label>
         </div>
-        <p class="muted">La commande sera marquée « saisie par un bénévole ». L'adhérent paiera chaque producteur directement (au retrait ou par virement).</p>
+        <p class="muted">La commande sera marquée « saisie par un bénévole ». ${unique() ? "L'adhérent paie sur place les producteurs présents. Pour les autres, il reçoit un lien de paiement unique par SMS ou par e-mail, à régler avant le retrait. Les bénévoles n'encaissent rien." : "L'adhérent paiera chaque producteur directement (au retrait ou par virement)."}</p>
       </div>
       ${S.phase !== "ouverte" ? '<p class="error">Les commandes sont closes.</p>' : ""}
       ${barreFiltres()}
@@ -650,7 +901,8 @@
       <h1>Tableau de bord, semaine ${SEMAINE}</h1>
       <div class="grid">
         <div class="card"><div class="muted">Commandes</div><div class="total">${S.commandes.length}</div></div>
-        <div class="card"><div class="muted">Volume total (pour information)</div><div class="total">${euros(total)}</div><small>Payé directement aux producteurs, jamais à l'association.</small></div>
+        <div class="card"><div class="muted">Volume total (pour information)</div><div class="total">${euros(total)}</div><small>${unique() ? `Payé en une fois par les acheteurs, réparti par ${esc(S.paiement.prestataire)}. L'association ne détient jamais les fonds.` : "Payé directement aux producteurs, jamais à l'association."}</small></div>
+        ${unique() ? `<div class="card"><div class="muted">Commandes en attente de paiement</div><div class="total">${S.commandes.filter(c => resteEnLigne(c).length).length}</div><small><a href="#/a/paiements">Voir les paiements</a></small></div>` : ""}
         <div class="card"><div class="muted">Producteurs actifs</div><div class="total">${S.producteurs.filter(p => p.valide).length}</div></div>
         <div class="card"><div class="muted">État</div><div class="total">${{ ouverte: "Ouvert", close: "Clos", annulee: "Annulé" }[S.phase]}</div></div>
         <div class="card"><div class="muted">Paiements sur place prévus</div><div class="total">${S.commandes.reduce((n, c) => n + c.surPlace.filter(pid => !c.payes.includes(pid)).length, 0)}</div>
@@ -664,6 +916,83 @@
         ${!attente.length && !certs.length && !ruptures.length ? '<p class="muted">Rien à signaler.</p>' : ""}
       </div>
       <div class="row no-print"><button class="secondaire" data-action="demo">Exporter les commandes (tableur)</button></div>`;
+  }
+
+  function vueAPaiements() {
+    const P = S.paiement, u = unique();
+    const payees = S.commandes.filter(c => c.pu.pids.length && repartition(c).parts.some(x => x.paye));
+    const attente = S.commandes.filter(c => resteEnLigne(c).length);
+    const reps = payees.map(c => repartition(c));
+    const encaisse = reps.reduce((s, r) => s + r.encaisse, 0);
+    const frais = reps.reduce((s, r) => s + r.fraisPaye, 0);
+    const commission = reps.reduce((s, r) => s + r.commissionPaye, 0);
+    // Ventes réglées sur place : hors prestataire, encaissées directement par les producteurs présents.
+    const surPlaceTotal = S.commandes.reduce((s, c) => s + partsSurPlace(c).reduce((a, x) => a + x.du, 0), 0);
+    const surPlaceEncaisse = S.commandes.reduce((s, c) => s + partsSurPlace(c).filter(x => x.encaisse).reduce((a, x) => a + x.du, 0), 0);
+    const rembourse = reps.reduce((s, r) => s + r.rembourse, 0);
+    // Total par producteur, toutes commandes payées confondues.
+    const parProd = {};
+    reps.forEach(r => r.parts.filter(x => x.paye).forEach(x => {
+      const t = parProd[x.pid] || (parProd[x.pid] = { brut: 0, frais: 0, commission: 0, rembourse: 0, net: 0, n: 0 });
+      ["brut", "frais", "commission", "rembourse", "net"].forEach(k => { t[k] += x[k]; });
+      t.n++;
+    }));
+    const champ = (k, label, step, suffixe) => `<label class="field">${label}<span class="row" style="gap:.3rem"><input type="number" min="0" step="${step}" data-pchamp="${k}" value="${P[k]}" style="width:6rem">${suffixe}</span></label>`;
+    return `
+      <h1>Paiements</h1>
+      <div class="card stack">
+        <h2 style="margin-top:0">Mode de paiement</h2>
+        <label class="field">Comment les acheteurs paient-ils ?
+          <select data-action="mode-paiement">
+            <option value="unique" ${u ? "selected" : ""}>Paiement unique, réparti automatiquement entre les producteurs</option>
+            <option value="direct" ${u ? "" : "selected"}>Paiement direct à chaque producteur (lien, virement ou sur place)</option>
+          </select></label>
+        <p class="muted" style="margin:0">Démo : changez de mode pour comparer les deux fonctionnements devant le CA. Les commandes en cours suivent le mode choisi.</p>
+      </div>
+      ${u ? `
+      <div class="card stack">
+        <h2 style="margin-top:0">Comment l'argent circule</h2>
+        <ol style="margin:0">
+          <li>L'acheteur paie <strong>une fois</strong> par carte, sur la page sécurisée de ${esc(P.prestataire)}.</li>
+          <li>${esc(P.prestataire)} garde les fonds sur des comptes protégés, au nom de chaque producteur. <strong>L'association ne les détient jamais.</strong></li>
+          <li>Chaque producteur reçoit sa part par virement le lundi qui suit le retrait, ${P.quiPaie === "producteurs" ? "frais de paiement déduits" : "sans frais déduits"}${P.commission ? `, moins ${P.commission.toLocaleString("fr-FR")} % de commission pour l'association` : ""}.</li>
+          <li>Un produit non livré est remboursé à l'acheteur, sur la part du producteur concerné uniquement.</li>
+          <li><strong>Exception : le paiement sur place.</strong> Si un producteur confirme sa présence le vendredi, l'acheteur peut choisir de le payer directement à son stand. Sa part sort alors du paiement en ligne. S'il annule sa présence, ses acheteurs sont prévenus et sa part rejoint leur paiement en ligne.</li>
+        </ol>
+      </div>
+      <div class="card stack">
+        <h2 style="margin-top:0">Réglages</h2>
+        <div class="row" style="align-items:flex-end">
+          <label class="field">Prestataire (exemple)
+            <select data-pchamp="prestataire">${["Stripe Connect", "Mangopay", "Lemonway"].map(n => `<option ${P.prestataire === n ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+          ${champ("taux", "Frais : pourcentage", "0.1", "%")}
+          ${champ("fixe", "Frais : part fixe", "0.05", "€ par paiement")}
+          ${champ("commission", "Commission association", "0.5", "%")}
+          <label class="field">Qui paie les frais ?
+            <select data-pchamp="quiPaie">
+              <option value="producteurs" ${P.quiPaie === "producteurs" ? "selected" : ""}>Les producteurs, au prorata</option>
+              <option value="association" ${P.quiPaie === "association" ? "selected" : ""}>L'association</option>
+              <option value="acheteur" ${P.quiPaie === "acheteur" ? "selected" : ""}>L'acheteur (frais de service)</option>
+            </select></label>
+        </div>
+        <p class="notice" style="margin:0">Les frais affichés sont des <strong>valeurs d'exemple</strong>. Remplacez-les par la grille à jour du prestataire retenu avant de présenter les chiffres.</p>
+      </div>
+      <div class="grid">
+        <div class="card"><div class="muted">Payé par les acheteurs</div><div class="total">${euros(encaisse)}</div><small>${payees.length} paiement${payees.length > 1 ? "s" : ""} unique${payees.length > 1 ? "s" : ""}</small></div>
+        <div class="card"><div class="muted">Frais de paiement</div><div class="total">${euros(frais)}</div><small>${{ producteurs: "Payés par les producteurs", association: "À la charge de l'association", acheteur: "Payés par les acheteurs" }[P.quiPaie]}</small></div>
+        <div class="card"><div class="muted">Remboursements</div><div class="total">${euros(rembourse)}</div><small>Produits non livrés</small></div>
+        <div class="card"><div class="muted">Commission association</div><div class="total">${euros(commission)}</div>${P.quiPaie === "association" ? `<small>Solde après frais : ${euros(commission - frais)}</small>` : ""}</div>
+        <div class="card"><div class="muted">Sur place (hors prestataire)</div><div class="total">${euros(surPlaceTotal)}</div><small>${euros(surPlaceEncaisse)} déjà encaissés par les producteurs présents</small></div>
+        <div class="card"><div class="muted">En attente de paiement en ligne</div><div class="total">${attente.length}</div><small>${attente.map(c => esc(c.acheteur)).join(", ") || "Aucune"}</small></div>
+      </div>
+      <h2>Versements aux producteurs du ${dateLongue(dateVersement())}</h2>
+      ${Object.keys(parProd).length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Producteur</th><th>Commandes</th><th>Ventes</th><th>Frais</th><th>Commission</th><th>Remboursé</th><th>À verser</th></tr></thead>
+        <tbody>${Object.entries(parProd).map(([pid, t]) => `<tr><td>${esc(prod(+pid).nom)}</td><td>${t.n}</td><td>${euros(t.brut)}</td><td>${t.frais ? "−" + euros(t.frais) : "–"}</td><td>${t.commission ? "−" + euros(t.commission) : "–"}</td><td>${t.rembourse ? "−" + euros(t.rembourse) : "–"}</td><td><strong>${euros(t.net)}</strong></td></tr>`).join("")}</tbody></table></div>`
+        : '<div class="card"><p class="muted">Aucune commande payée pour l\'instant.</p></div>'}
+      <h2>Détail par commande</h2>
+      ${payees.map(c => `<div class="card stack"><div class="row spread"><h3>n° ${c.num} · ${esc(c.acheteur)}</h3><span class="row"><span class="ref">${refUnique(c.num)}</span> <strong>${euros(repartition(c).totalAcheteur)}</strong></span></div>${tableRepartition(repartition(c))}</div>`).join("")}`
+      : `<div class="card"><p>Mode actuel : chaque acheteur paie chaque producteur séparément, avec le lien, le RIB ou sur place. L'association ne voit pas les paiements ; les producteurs les pointent eux-mêmes.</p></div>`}`;
   }
 
   function vueCalendrier() {
@@ -722,6 +1051,7 @@
         <p class="notice">Textes provisoires de la maquette, à faire relire. Ce ne sont pas des avis juridiques.</p>
         <h2>Éditeur</h2><p>Association ADAME des marais, loi 1901, Marchésieux (50190). Adresse, numéro RNA et responsable de publication à compléter. Hébergeur à compléter.</p>
         <h2>Rôle de l'association</h2><p>L'association met en relation des acheteurs et des producteurs locaux et prête un lieu de retrait. Elle ne vend aucun produit et n'encaisse aucune somme. Chaque producteur est seul vendeur de ses produits, responsable de leur qualité, de leur étiquetage, des informations affichées et de leur prix.</p>
+        ${unique() ? `<h2>Paiement</h2><p>Les paiements sont traités par ${esc(S.paiement.prestataire)}, établissement de paiement agréé (dénomination et numéro d'agrément à compléter). L'acheteur paie en une fois ; le prestataire répartit les fonds sur le compte de chaque producteur. Les fonds ne transitent jamais par l'association${S.paiement.commission ? `, qui perçoit une commission de ${S.paiement.commission.toLocaleString("fr-FR")} % pour couvrir ses frais de fonctionnement` : ""}. Un produit non livré est remboursé sur le moyen de paiement utilisé.</p>` : ""}
         <h2>Bio</h2><p>Seuls les produits portant le badge « Certifié AB » sont issus de l'agriculture biologique certifiée. Les autres producteurs décrivent librement leurs pratiques.</p>
         <h2>Alcool</h2><p>La vente d'alcool aux mineurs est interdite. L'abus d'alcool est dangereux pour la santé, à consommer avec modération.</p>
         <h2>Données personnelles</h2><p>Responsable de traitement : l'association. Données : nom, e-mail, téléphone facultatif, commune, commandes. Un producteur ne voit que les acheteurs de ses propres commandes. Conservation : 3 ans après la dernière commande. Vous pouvez consulter, exporter et supprimer vos données depuis votre compte. Hébergement dans l'Union européenne. Seuls des cookies techniques sont utilisés.</p>
@@ -937,7 +1267,10 @@
         S.presents = S.presents.filter(x => x !== pid);
         concernes.forEach(c => {
           c.surPlace = c.surPlace.filter(x => x !== pid);
-          email(c.acheteur, `${prod(pid).nom} ne sera pas présent : merci de payer en ligne`);
+          // En paiement unique, sa part rejoint le paiement en ligne de l'acheteur (complément si celui-ci avait déjà payé).
+          email(c.acheteur, unique()
+            ? `${prod(pid).nom} ne sera pas présent : ${euros(repartition(c).reste)} à payer en ligne`
+            : `${prod(pid).nom} ne sera pas présent : merci de payer en ligne`);
         });
         toast(concernes.length ? `${concernes.length} acheteur(s) prévenu(s) de payer en ligne.` : "Absence enregistrée : paiement en ligne uniquement.");
       }
@@ -947,7 +1280,10 @@
       const c = S.commandes.find(x => x.num === +el.dataset.num), pid = +el.dataset.pid;
       c.surPlace = c.surPlace.filter(x => x !== pid);
       email(prod(pid).nom, `Commande n° ${c.num} : ${c.acheteur} paiera en ligne`);
-      toast(`Vous paierez ${prod(pid).nom} en ligne. Le producteur en est informé.`);
+      if (unique()) {
+        toast(`${prod(pid).nom} est ajouté à votre paiement en ligne. Le producteur en est informé.`);
+        location.hash = "#/paiement";
+      } else toast(`Vous paierez ${prod(pid).nom} en ligne. Le producteur en est informé.`);
       rendre();
     },
     cgu(el) { S.cgu = el.checked; if (el.checked && S.erreurPanier && S.erreurPanier.includes("conditions")) S.erreurPanier = ""; rendre(); },
@@ -959,13 +1295,19 @@
       const modification = !!maCommande();
       let c = maCommande();
       if (c) { c.lignes = lignes; c.payes = c.payes.filter(pid => lignes.some(l => produit(l.pid).prod === pid)); }
-      else { c = { num: S.prochainNum++, acheteur: ACHETEUR_DEMO.nom, tel: ACHETEUR_DEMO.tel, tiers: false, saisiePar: "", lignes, payes: [], remis: [], nonLivres: [], surPlace: [] }; S.commandes.push(c); }
+      else {
+        c = { num: S.prochainNum++, acheteur: ACHETEUR_DEMO.nom, tel: ACHETEUR_DEMO.tel, tiers: false, saisiePar: "", lignes, payes: [], remis: [], nonLivres: [], surPlace: [],
+          pu: { statut: "attente", pids: [] }, rembourse: [], _unique: unique(), _direct: { payes: [], surPlace: [] } };
+        S.commandes.push(c);
+      }
+      // Sur place : seulement chez un producteur qui a confirmé sa présence. Sinon, paiement en ligne.
       c.surPlace = Object.keys(parProducteur(lignes)).map(Number)
         .filter(pid => S.presents.includes(pid) && S.choixPaiement[pid] === "place" && !c.payes.includes(pid));
       S.panier = {}; S.cgu = false; S.choixPaiement = {};
       email(ACHETEUR_DEMO.nom, `Confirmation de votre commande n° ${c.num}`);
+      c.surPlace.forEach(pid => email(prod(pid).nom, `Commande n° ${c.num} : ${c.acheteur} vous paiera sur place vendredi`));
       S.flash = modification ? "Modifications enregistrées." : "Commande enregistrée.";
-      location.hash = "#/commande";
+      location.hash = unique() && resteEnLigne(c).length ? "#/paiement" : "#/commande";
       rendre();
     },
     modifier() {
@@ -978,9 +1320,46 @@
     },
     annuler(el) {
       if (!confirmer(el, "Confirmer l'annulation")) return;
-      S.commandes = S.commandes.filter(c => c !== maCommande());
+      const c0 = maCommande();
+      const rembourse = unique() && c0 && c0.pu.pids.length ? arrondi(repartition(c0).encaisse - repartition(c0).rembourse) : 0;
+      if (c0) c0.surPlace.forEach(pid => email(prod(pid).nom, `Commande n° ${c0.num} annulée : rien à encaisser sur place`));
+      S.commandes = S.commandes.filter(c => c !== c0);
       email(ACHETEUR_DEMO.nom, "Annulation de votre commande");
-      toast("Commande annulée.");
+      if (rembourse) email(ACHETEUR_DEMO.nom, `Remboursement intégral : ${euros(rembourse)}`);
+      toast(rembourse ? `Commande annulée. ${euros(rembourse)} vous sont remboursés sur votre carte.` : "Commande annulée.");
+      rendre();
+    },
+    "payer-ok"() {
+      const c = maCommande();
+      if (!c) return;
+      const nouveaux = resteEnLigne(c);
+      const montantPaye = repartition(c).reste;
+      c.pu = { statut: "paye", quand: new Date().toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" }),
+        n: (c.pu.n || 0) + 1, pids: [...new Set([...c.pu.pids, ...nouveaux])] };
+      c.payes = [...new Set([...c.payes, ...nouveaux])];
+      const r = repartition(c);
+      email(c.acheteur, `Reçu de paiement : ${euros(montantPaye)} (commande n° ${c.num})`);
+      r.parts.filter(x => nouveaux.includes(x.pid)).forEach(x => email(prod(x.pid).nom, `Commande n° ${c.num} payée : ${euros(x.net)} vous seront versés le ${dateLongue(dateVersement())}`));
+      S.flash = "Paiement accepté.";
+      location.hash = "#/commande";
+      rendre();
+    },
+    "payer-refus"() {
+      const c = maCommande();
+      if (!c) return;
+      c.pu.statut = "refuse";
+      toast("Paiement refusé (simulation). Rien n'a été prélevé.");
+      rendre();
+    },
+    "mode-paiement"(el) {
+      appliquerMode(S, el.value);
+      toast(el.value === "unique" ? "Paiement unique activé." : "Retour au paiement direct à chaque producteur.");
+      rendre();
+    },
+    "reglage-paiement"(el) {
+      const champ = el.dataset.pchamp;
+      S.paiement[champ] = el.type === "number" ? Math.max(0, +el.value || 0) : el.value;
+      toast("Réglage enregistré.");
       rendre();
     },
     "lien-demo"(el) { toast(`Lien de démonstration : ici, la page de paiement ${el.dataset.libelle} du producteur s'ouvrirait.`); },
@@ -1001,10 +1380,16 @@
     },
     "non-livre"(el) {
       const c = S.commandes.find(x => x.num === +el.dataset.num);
-      if (!confirmer(el, `Confirmer : prévenir ${c.acheteur}`)) return;
+      const ligne = c.lignes.find(l => l.pid === +el.dataset.pid);
+      const aRembourser = unique() && c.pu.pids.includes(produit(ligne.pid).prod) && !c.surPlace.includes(produit(ligne.pid).prod) ? ligne.qte * ligne.prix : 0;
+      if (!confirmer(el, aRembourser ? `Confirmer : rembourser ${euros(aRembourser)} à ${c.acheteur}` : `Confirmer : prévenir ${c.acheteur}`)) return;
       c.nonLivres.push(+el.dataset.pid);
       email(c.acheteur, `Produit non livré : ${produit(+el.dataset.pid).nom}`);
-      toast(`${c.acheteur} serait prévenu(e) par e-mail.`);
+      if (aRembourser) {
+        c.rembourse.push({ pid: ligne.pid, montant: aRembourser, quand: new Date().toLocaleString("fr-FR") });
+        email(c.acheteur, `Remboursement de ${euros(aRembourser)} sur votre carte`);
+      }
+      toast(aRembourser ? `${euros(aRembourser)} remboursés à ${c.acheteur}, déduits de votre versement.` : `${c.acheteur} serait prévenu(e) par e-mail.`);
       rendre();
     },
     "annuler-non-livre"(el) {
@@ -1074,8 +1459,12 @@
       const lignes = Object.entries(tiers.panier).filter(([, q]) => q > 0).map(([pid, qte]) => ({ pid: +pid, qte, prix: produit(+pid).prix }));
       // Une personne sans smartphone paie sur place les producteurs présents, en ligne ou par virement les autres.
       const surPlace = Object.keys(parProducteur(lignes)).map(Number).filter(pid => S.presents.includes(pid));
-      S.commandes.push({ num: S.prochainNum++, acheteur: tiers.nom.trim(), tel: tiers.tel.trim(), tiers: true, saisiePar: "Bénévole", lignes, payes: [], remis: [], nonLivres: [], surPlace });
-      toast(`Commande enregistrée pour ${tiers.nom.trim()}.${surPlace.length ? ` Paiement sur place : ${surPlace.map(pid => prod(pid).nom).join(", ")}.` : ""}`);
+      const ct = { num: S.prochainNum++, acheteur: tiers.nom.trim(), tel: tiers.tel.trim(), tiers: true, saisiePar: "Bénévole", lignes, payes: [], remis: [], nonLivres: [], surPlace,
+        pu: { statut: "attente", pids: [] }, rembourse: [], _unique: unique(), _direct: { payes: [], surPlace: [] } };
+      S.commandes.push(ct);
+      const enLigneTiers = unique() && resteEnLigne(ct).length;
+      if (enLigneTiers) email(ct.acheteur, `Lien de paiement : ${euros(repartition(ct).reste)} pour votre commande`);
+      toast(`Commande enregistrée pour ${ct.acheteur}.${surPlace.length ? ` Paiement sur place : ${surPlace.map(pid => prod(pid).nom).join(", ")}.` : ""}${enLigneTiers ? " Un lien de paiement unique lui est envoyé pour le reste." : ""}`);
       tiers = { nom: "", tel: "", commune: "", panier: {} };
       location.hash = "#/b/retrait";
       rendre();
@@ -1121,6 +1510,7 @@
       if (compteur) compteur.textContent = `${Object.keys(avisDe(el.dataset.avis).reponses).length} réponse(s) donnée(s)`;
     }
     else if ((el.tagName === "SELECT" || el.type === "radio") && el.dataset.action) actions[el.dataset.action](el);
+    else if (el.dataset.pchamp) actions["reglage-paiement"](el);
     else if (el.dataset.reglage) {
       const [cle, champ] = el.dataset.reglage.split(".");
       S.reglages[cle][champ] = el.value;
