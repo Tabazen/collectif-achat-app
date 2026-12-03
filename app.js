@@ -65,6 +65,7 @@
       if (!c.pu) c.pu = { statut: "attente", pids: [] };
       if (!c.pu.pids) c.pu.pids = [];
       if (!c.rembourse) c.rembourse = [];
+      if (!c.annules) c.annules = [];
       if (mode === "unique") {
         if (!c._unique) c._direct = { payes: c.payes.slice(), surPlace: c.surPlace.slice() };
         c._unique = true;
@@ -84,7 +85,7 @@
     if (!etat.presents) etat.presents = neuf.presents;
     if (!etat.choixPaiement) etat.choixPaiement = {};
     if (!etat.avis) etat.avis = {};
-    etat.commandes.forEach(c => { if (!c.surPlace) c.surPlace = []; });
+    etat.commandes.forEach(c => { if (!c.surPlace) c.surPlace = []; if (!c.annules) c.annules = []; });
     if (!etat.paiement) etat.paiement = neuf.paiement;
     if (!etat.modePaiement) appliquerMode(etat, "direct");
     return etat;
@@ -178,13 +179,19 @@
   // Répartition de la partie en ligne d'une commande : part de chaque producteur, frais, commission, remboursements, montant versé.
   function repartition(c) {
     const P = S.paiement, pp = (c.pu && c.pu.pids) || [];
-    const parts = Object.entries(parProducteur(c.lignes)).filter(([pid]) => !c.surPlace.includes(+pid)).map(([pid, ls]) => {
+    // Articles annulés par l'acheteur après paiement en ligne : ils restent dans la part payée et sont remboursés sur la carte.
+    const annulCarte = (c.annules || []).filter(a => a.mode === "carte");
+    const groupes = parProducteur(c.lignes);
+    annulCarte.forEach(a => { if (!groupes[a.prod]) groupes[a.prod] = []; });
+    const parts = Object.entries(groupes).filter(([pid]) => !c.surPlace.includes(+pid)).map(([pid, ls]) => {
       const paye = pp.includes(+pid);
+      const annule = paye ? montant(annulCarte.filter(a => a.prod === +pid)) : 0;
       return {
         pid: +pid, paye,
         // Avant paiement, un produit non livré est simplement retiré. Après paiement, il est remboursé.
-        brut: montant(paye ? ls : ls.filter(l => !c.nonLivres.includes(l.pid))),
-        rembourse: paye ? montant(ls.filter(l => c.nonLivres.includes(l.pid))) : 0,
+        brut: montant(paye ? ls : ls.filter(l => !c.nonLivres.includes(l.pid))) + annule,
+        rembourse: (paye ? montant(ls.filter(l => c.nonLivres.includes(l.pid))) : 0) + annule,
+        annule,
       };
     });
     const base = parts.reduce((s, x) => s + x.brut, 0);
@@ -239,6 +246,80 @@
       ${sp.length ? `<div><strong>Sur place vendredi : ${euros(sp.reduce((s, x) => s + x.du, 0))}</strong>, à régler directement à ${sp.map(x => esc(prod(x.pid).nom)).join(", ")}.</div>` : ""}
       <div>L'association ne détient jamais l'argent.</div>
     </div>`;
+  }
+
+  // ---------- Annulation partielle ----------
+
+  let selAnnul = []; // produits cochés par l'acheteur pour annulation
+
+  // Comment l'acheteur récupère son argent pour un article annulé chez ce producteur.
+  // carte : remboursé par le prestataire | sur-place : déjà réglé au stand | producteur : déjà payé en direct | aucun : rien n'a été payé
+  function modeRemboursement(c, prodId) {
+    if (c.surPlace.includes(prodId)) return c.payes.includes(prodId) ? "sur-place" : "aucun";
+    if (unique()) return c.pu.pids.includes(prodId) ? "carte" : "aucun";
+    return c.payes.includes(prodId) ? "producteur" : "aucun";
+  }
+  function libelleRemb(mode, prodId) {
+    const p = prod(prodId);
+    return {
+      carte: "Déjà payé en ligne : remboursé sur votre carte sous quelques jours",
+      "sur-place": `Déjà réglé sur place : ${p.nom} vous rembourse vendredi à son stand`,
+      producteur: `Déjà payé : ${p.nom} vous rembourse (${p.regleManquant.replace(/\.$/, "")})`,
+    }[mode] || "Pas encore payé : rien à rembourser, le montant est simplement retiré";
+  }
+  const LIBELLE_COURT = { carte: "Remboursé sur la carte", "sur-place": "Remboursé sur place par le producteur", producteur: "Remboursé par le producteur", aucun: "Non payé, rien à rembourser" };
+
+  function resumeAnnulation(c, lignes) {
+    const sommes = {};
+    lignes.forEach(l => { const m = modeRemboursement(c, produit(l.pid).prod); sommes[m] = (sommes[m] || 0) + l.qte * l.prix; });
+    const morceaux = [];
+    if (sommes.carte) morceaux.push(`<strong>${euros(sommes.carte)}</strong> remboursés sur votre carte`);
+    if (sommes["sur-place"]) morceaux.push(`<strong>${euros(sommes["sur-place"])}</strong> remboursés sur place vendredi par le producteur`);
+    if (sommes.producteur) morceaux.push(`<strong>${euros(sommes.producteur)}</strong> remboursés directement par le producteur`);
+    if (sommes.aucun) morceaux.push(`<strong>${euros(sommes.aucun)}</strong> retirés de ce qu'il vous reste à payer`);
+    const tout = lignes.length === c.lignes.length;
+    return (tout ? "Tous les articles sont cochés : c'est toute la commande qui sera annulée. " : "") + morceaux.join(", ") + ".";
+  }
+
+  // Bloc de l'acheteur : cocher des articles puis les annuler, avec le mode de remboursement affiché pour chacun.
+  function blocAnnulation(c) {
+    if (S.phase !== "ouverte" || !c.lignes.length) return "";
+    selAnnul = selAnnul.filter(pid => c.lignes.some(l => l.pid === pid));
+    const sel = c.lignes.filter(l => selAnnul.includes(l.pid));
+    return `<div class="card stack no-print">
+      <h2 style="margin-top:0">Annuler certains articles</h2>
+      <p class="muted" style="margin:0">Cochez les articles dont vous ne voulez plus. Le reste de votre commande est conservé.</p>
+      ${c.lignes.map(l => {
+        const x = produit(l.pid), m = modeRemboursement(c, x.prod);
+        return `<label class="pickup"><input type="checkbox" data-action="sel-annul" data-pid="${l.pid}" ${selAnnul.includes(l.pid) ? "checked" : ""}>
+          <span><strong>${l.qte} × ${esc(x.nom)}</strong> – ${euros(l.qte * l.prix)} <span class="muted">(${esc(prod(x.prod).nom)})</span><br>
+          <small class="muted">${esc(libelleRemb(m, x.prod))}</small></span></label>`;
+      }).join("")}
+      ${sel.length ? `<p class="notice" style="margin:0">${resumeAnnulation(c, sel)}</p>` : ""}
+      <div><button class="danger" data-action="annuler-articles" ${sel.length ? "" : "disabled"}>${!sel.length ? "Annuler les articles cochés"
+        : sel.length === c.lignes.length ? "Annuler toute la commande"
+        : `Annuler ${sel.length} article${sel.length > 1 ? "s" : ""} (${euros(montant(sel))})`}</button></div>
+    </div>`;
+  }
+
+  // Historique des articles annulés, visible par l'acheteur.
+  function blocHistoriqueAnnulations(c) {
+    if (!c.annules || !c.annules.length) return "";
+    return `<div class="card stack"><h2 style="margin-top:0">Articles annulés</h2>
+      <ul style="margin:0">${c.annules.map(a => `<li><span class="strike">${a.qte} × ${esc(produit(a.pid).nom)} – ${euros(a.qte * a.prix)}</span>
+        <span class="muted">(${esc(prod(a.prod).nom)}, le ${esc(a.quand)})</span> <span class="badge ${a.mode === "aucun" ? "local" : "attente"}">${LIBELLE_COURT[a.mode]}</span></li>`).join("")}</ul></div>`;
+  }
+
+  // Annulation complète de la commande de l'acheteur (bouton dédié, ou tous les articles cochés).
+  function annulerCommande(c0) {
+    const rembourse = unique() && c0 && c0.pu.pids.length ? arrondi(repartition(c0).encaisse - repartition(c0).rembourse) : 0;
+    if (c0) c0.surPlace.forEach(pid => email(prod(pid).nom, `Commande n° ${c0.num} annulée : ${c0.payes.includes(pid) ? "remboursez l'acheteur à votre stand" : "rien à encaisser sur place"}`));
+    S.commandes = S.commandes.filter(c => c !== c0);
+    selAnnul = [];
+    email(ACHETEUR_DEMO.nom, "Annulation de votre commande");
+    if (rembourse) email(ACHETEUR_DEMO.nom, `Remboursement intégral : ${euros(rembourse)}`);
+    toast(rembourse ? `Commande annulée. ${euros(rembourse)} vous sont remboursés sur votre carte.` : "Commande annulée.");
+    rendre();
   }
 
   function toast(msg) {
@@ -511,6 +592,8 @@
       <p>Retrait ${dateLongue(VENDREDI)}, ${S.reglages.retrait.debut}–${S.reglages.retrait.fin}, ${esc(window.DEMO_DATA.association.lieu)}.</p>
       <p class="notice">Payez chaque producteur séparément. L'association et les bénévoles ne reçoivent aucun argent.</p>
       ${blocsPaiement(c)}
+      ${blocAnnulation(c)}
+      ${blocHistoriqueAnnulations(c)}
       ${S.phase === "ouverte" ? `<div class="row no-print">
         <button class="secondaire" data-action="modifier">Modifier</button>
         <button class="danger" data-action="annuler">Annuler ma commande</button></div>` : '<p class="muted">Les commandes sont closes : modification impossible.</p>'}`;
@@ -534,7 +617,7 @@
         ${st === "complement" ? `<p class="notice" style="margin:0">Un producteur que vous deviez payer sur place ne sera pas présent : sa part s'ajoute au paiement en ligne.</p>` : ""}
         <div><span class="muted">Référence :</span> <span class="ref">${refUnique(c.num)}</span> · <span class="muted">${r.parts.map(x => esc(prod(x.pid).nom)).join(", ")}</span></div>
         ${st === "paye" ? "" : `<div><a class="btn" href="#/paiement">Payer ${euros(r.reste)}</a></div>`}
-        ${r.rembourse ? `<p class="notice" style="margin:0">Remboursé : <strong>${euros(r.rembourse)}</strong> pour un produit non livré. Le remboursement arrive sur votre carte sous quelques jours.</p>` : ""}
+        ${r.rembourse ? `<p class="notice" style="margin:0">Remboursé : <strong>${euros(r.rembourse)}</strong> pour des articles non livrés ou annulés. Le remboursement arrive sur votre carte sous quelques jours.</p>` : ""}
       </div>` : ""}
       ${sp.length ? `<div class="card pay-block stack">
         <div class="row spread"><h3>Paiement sur place, vendredi</h3>${sp.every(x => x.encaisse) ? '<span class="badge ok">Réglé</span>' : '<span class="badge local">À régler sur place</span>'}</div>
@@ -551,10 +634,12 @@
             return `<li class="${nl ? "strike" : ""}">${l.qte} × ${esc(produit(l.pid).nom)} (${esc(produit(l.pid).unite)}) – ${euros(l.qte * l.prix)}${nl ? ` <span class="badge alerte">Non livré${payeLigne ? ", remboursé" : ""}</span>` : ""}</li>`;
           }).join("")}</ul></div>`;
       }).join("")}
+      ${blocAnnulation(c)}
+      ${blocHistoriqueAnnulations(c)}
       <p class="muted">${r.parts.length ? `Votre paiement en ligne est réparti automatiquement entre les producteurs par ${esc(S.paiement.prestataire)}. ` : ""}L'association ne détient jamais l'argent.</p>
       ${S.phase !== "ouverte" ? '<p class="muted">Les commandes sont closes : modification impossible.</p>'
         : dejaPaye ? `<div class="row no-print"><button class="danger" data-action="annuler">Annuler et être remboursé</button></div>
-            <p class="muted">Commande déjà payée en ligne : pour la modifier, annulez-la (remboursement intégral de la partie en ligne) puis repassez commande.</p>`
+            <p class="muted">Commande déjà payée en ligne : vous pouvez annuler certains articles ci-dessus, ou toute la commande. Pour ajouter des produits, annulez-la puis repassez commande.</p>`
         : `<div class="row no-print"><button class="secondaire" data-action="modifier">Modifier</button>
             <button class="danger" data-action="annuler">Annuler ma commande</button></div>`}`;
   }
@@ -676,7 +761,26 @@
             ${pu ? `<span class="muted">${puPaye ? `Votre part versée : <strong>${euros(repartition(c).parts.find(x => x.pid === pid).net)}</strong>` : "Versement après paiement en ligne de l'acheteur"}</span>`
               : `<label class="row"><input type="checkbox" data-action="paye" data-num="${c.num}" ${paye ? "checked" : ""}> ${surPlace ? "Encaissé sur place" : "Payé"}</label>`}</div>
         </div>`;
-      }).join("")}`;
+      }).join("")}
+      ${blocAnnulesProducteur(pid)}`;
+  }
+
+  // Articles annulés par les acheteurs chez ce producteur, avec ce qu'il doit faire (ou non) pour le remboursement.
+  function blocAnnulesProducteur(pid) {
+    const liste = [];
+    S.commandes.forEach(c => (c.annules || []).filter(a => a.prod === pid).forEach(a => liste.push({ c, a })));
+    if (!liste.length) return "";
+    const aRembourser = liste.filter(({ a }) => a.mode === "sur-place" || a.mode === "producteur");
+    return `<h2>Articles annulés par les acheteurs</h2>
+      <div class="card stack">
+        ${aRembourser.length ? `<p class="notice" style="margin:0"><strong>À rembourser par vous : ${euros(aRembourser.reduce((s, { a }) => s + a.qte * a.prix, 0))}</strong>. Ces articles vous avaient déjà été payés directement.</p>` : ""}
+        <div class="table-wrap"><table>
+          <thead><tr><th>Acheteur</th><th>Article</th><th>Montant</th><th>Remboursement</th><th>Annulé le</th></tr></thead>
+          <tbody>${liste.map(({ c, a }) => `<tr><td>${esc(c.acheteur)} <span class="muted">n° ${c.num}</span></td><td>${a.qte} × ${esc(produit(a.pid).nom)}</td>
+            <td>${euros(a.qte * a.prix)}</td><td>${{ carte: "Remboursé sur la carte, déduit de votre versement", "sur-place": "À rembourser à votre stand vendredi", producteur: `À rembourser par vous (${esc(prod(pid).regleManquant.replace(/\.$/, ""))})`, aucun: "Non payé : rien à faire" }[a.mode]}</td>
+            <td>${esc(a.quand)}</td></tr>`).join("")}</tbody></table></div>
+        <small class="muted">Ces articles ne sont plus à préparer pour vendredi.</small>
+      </div>`;
   }
 
   // Parts d'un producteur sur les commandes de la semaine, en mode paiement unique.
@@ -1297,7 +1401,7 @@
       if (c) { c.lignes = lignes; c.payes = c.payes.filter(pid => lignes.some(l => produit(l.pid).prod === pid)); }
       else {
         c = { num: S.prochainNum++, acheteur: ACHETEUR_DEMO.nom, tel: ACHETEUR_DEMO.tel, tiers: false, saisiePar: "", lignes, payes: [], remis: [], nonLivres: [], surPlace: [],
-          pu: { statut: "attente", pids: [] }, rembourse: [], _unique: unique(), _direct: { payes: [], surPlace: [] } };
+          pu: { statut: "attente", pids: [] }, rembourse: [], annules: [], _unique: unique(), _direct: { payes: [], surPlace: [] } };
         S.commandes.push(c);
       }
       // Sur place : seulement chez un producteur qui a confirmé sa présence. Sinon, paiement en ligne.
@@ -1320,13 +1424,46 @@
     },
     annuler(el) {
       if (!confirmer(el, "Confirmer l'annulation")) return;
-      const c0 = maCommande();
-      const rembourse = unique() && c0 && c0.pu.pids.length ? arrondi(repartition(c0).encaisse - repartition(c0).rembourse) : 0;
-      if (c0) c0.surPlace.forEach(pid => email(prod(pid).nom, `Commande n° ${c0.num} annulée : rien à encaisser sur place`));
-      S.commandes = S.commandes.filter(c => c !== c0);
-      email(ACHETEUR_DEMO.nom, "Annulation de votre commande");
-      if (rembourse) email(ACHETEUR_DEMO.nom, `Remboursement intégral : ${euros(rembourse)}`);
-      toast(rembourse ? `Commande annulée. ${euros(rembourse)} vous sont remboursés sur votre carte.` : "Commande annulée.");
+      annulerCommande(maCommande());
+    },
+    "sel-annul"(el) {
+      const pid = +el.dataset.pid;
+      selAnnul = el.checked ? [...new Set([...selAnnul, pid])] : selAnnul.filter(x => x !== pid);
+      rendre();
+    },
+    "annuler-articles"(el) {
+      const c = maCommande();
+      if (!c || S.phase !== "ouverte") return;
+      const sel = c.lignes.filter(l => selAnnul.includes(l.pid));
+      if (!sel.length) return;
+      if (!confirmer(el, sel.length === c.lignes.length ? "Confirmer : annuler toute la commande" : `Confirmer l'annulation de ${sel.length} article${sel.length > 1 ? "s" : ""}`)) return;
+      if (sel.length === c.lignes.length) return annulerCommande(c);
+      // Résumé calculé avant de retirer les articles, tant que l'état de paiement de chaque producteur est intact.
+      const resume = resumeAnnulation(c, sel).replace(/<[^>]+>/g, "");
+      const quand = new Date().toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+      const parProd = {};
+      sel.forEach(l => {
+        const prodId = produit(l.pid).prod, mode = modeRemboursement(c, prodId);
+        c.annules.push({ pid: l.pid, prod: prodId, qte: l.qte, prix: l.prix, mode, quand });
+        if (mode === "carte") c.rembourse.push({ pid: l.pid, montant: l.qte * l.prix, quand, motif: "annulation" });
+        (parProd[prodId] = parProd[prodId] || []).push(l);
+      });
+      c.lignes = c.lignes.filter(l => !selAnnul.includes(l.pid));
+      c.nonLivres = c.nonLivres.filter(pid => c.lignes.some(l => l.pid === pid));
+      // Un producteur sans article restant sort de la commande (sur place, remis, payé). Le paiement en ligne déjà fait reste tracé dans pu.pids.
+      const restants = pidsCommande(c, S.produits);
+      c.surPlace = c.surPlace.filter(pid => restants.includes(pid));
+      c.remis = c.remis.filter(pid => restants.includes(pid));
+      c.payes = c.payes.filter(pid => restants.includes(pid));
+      Object.entries(parProd).forEach(([prodId, ls]) => {
+        const mode = c.annules.find(a => a.pid === ls[0].pid).mode;
+        email(prod(+prodId).nom, `Commande n° ${c.num} : ${ls.map(l => `${l.qte} × ${produit(l.pid).nom}`).join(", ")} annulé par l'acheteur`
+          + (mode === "sur-place" || mode === "producteur" ? ` : remboursez ${euros(montant(ls))}` : mode === "carte" ? ` : ${euros(montant(ls))} remboursés sur la carte, déduits de votre versement` : ""));
+      });
+      email(ACHETEUR_DEMO.nom, `Annulation partielle de votre commande n° ${c.num}`);
+      selAnnul = [];
+      S.flash = "";
+      toast(`Articles annulés. ${resume}`);
       rendre();
     },
     "payer-ok"() {
@@ -1460,7 +1597,7 @@
       // Une personne sans smartphone paie sur place les producteurs présents, en ligne ou par virement les autres.
       const surPlace = Object.keys(parProducteur(lignes)).map(Number).filter(pid => S.presents.includes(pid));
       const ct = { num: S.prochainNum++, acheteur: tiers.nom.trim(), tel: tiers.tel.trim(), tiers: true, saisiePar: "Bénévole", lignes, payes: [], remis: [], nonLivres: [], surPlace,
-        pu: { statut: "attente", pids: [] }, rembourse: [], _unique: unique(), _direct: { payes: [], surPlace: [] } };
+        pu: { statut: "attente", pids: [] }, rembourse: [], annules: [], _unique: unique(), _direct: { payes: [], surPlace: [] } };
       S.commandes.push(ct);
       const enLigneTiers = unique() && resteEnLigne(ct).length;
       if (enLigneTiers) email(ct.acheteur, `Lien de paiement : ${euros(repartition(ct).reste)} pour votre commande`);
